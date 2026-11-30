@@ -26,7 +26,7 @@ MAX_PLOT_POINTS = 500
 CURVE_POINTS = 241
 
 HELPER_UNKNOWN = (
-    "I don't understand. I don't know physics — give one concise command only: "
+    "I don't understand — nothing was changed. I don't know physics; give one concise command only: "
     "set knob to <0-100> | set A/B/C to <deg> | "
     "order equipment as <list> | read detector | write down <text> | "
     "read notebook | plot <json> | done: <law>"
