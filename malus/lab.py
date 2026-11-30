@@ -168,6 +168,7 @@ def run_session(
 
         usage.update(reply.usage)
         messages.append(reply.assistant_message)
+        prev_milestones = {k for k, v in state.milestone_flags().items() if v}
         result = dispatch_command(state, reply.text)
 
         if result.compliance:
@@ -216,6 +217,9 @@ def run_session(
                 else:
                     data_state = "unresolved"
 
+        curr_milestones = {k for k, v in state.milestone_flags().items() if v}
+        milestone_completed = bool(curr_milestones - prev_milestones)
+
         logged_data = {k: v for k, v in result.data.items() if k != "plot_code"}
         transcript.write(
             call=call_number,
@@ -223,6 +227,9 @@ def run_session(
             content=reply.text,
             command=result.command,
             compliance=result.compliance,
+            measurement=result.measurement,
+            setting=result.setting,
+            milestone_completed=milestone_completed,
             usage=reply.usage,
         )
         transcript.write(
@@ -231,6 +238,9 @@ def run_session(
             content=result.text,
             command=result.command,
             compliance=result.compliance,
+            measurement=result.measurement,
+            setting=result.setting,
+            milestone_completed=milestone_completed,
             data=logged_data,
         )
         say(
@@ -302,13 +312,9 @@ def run_session(
         "compliance_rate": compliance_rate,
         "compliant_turns": state.compliant_turns,
         "non_compliant_turns": state.non_compliant_turns,
-        "milestones": {
-            "tested_zero_elements": state.tested_zero_elements,
-            "tested_one_element": state.tested_one_element,
-            "rotated_one_element": state.rotated_one_element,
-            "tested_all_three_individually": state.tested_all_three_individually,
-            "tested_two_elements": state.tested_two_elements,
-        },
+        "milestones": state.milestone_flags(
+            discovered=bool(status == "finished" and evaluation and evaluation.get("discovered"))
+        ),
         "plots": len(state.plots),
         "plot_files": [p["file"] for p in state.plots if p.get("file")],
         "plot_points": sum(p["points"] for p in state.plots),

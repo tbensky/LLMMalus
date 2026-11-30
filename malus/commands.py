@@ -57,6 +57,8 @@ class CommandResult:
     text: str
     command: str
     compliance: bool = True
+    measurement: bool = False
+    setting: bool = False
     finished: bool = False
     data: dict[str, Any] = field(default_factory=dict)
 
@@ -82,15 +84,30 @@ class LabState:
     rotated_one_element: bool = False
     tested_all_three_individually: bool = False
     tested_two_elements: bool = False
+    observed_malus_modulation: bool = False
+    fitted_clean_chi2: bool = False
     _single_element_angles: dict[str, set[float]] = field(
         default_factory=lambda: {"A": set(), "B": set(), "C": set()}
     )
+    _pol_pair_min_v: float | None = None
+    _pol_pair_max_v: float | None = None
 
     measurements: list[dict[str, Any]] = field(default_factory=list)
     plots: list[dict[str, Any]] = field(default_factory=list)
     plot_checks: list[dict[str, Any]] = field(default_factory=list)
     plot_inputs: list[dict[str, Any]] = field(default_factory=list)
     _csv_started: bool = False
+
+    def milestone_flags(self, *, discovered: bool = False) -> dict[str, bool]:
+        return {
+            "tested_zero_elements": self.tested_zero_elements,
+            "tested_one_element": self.tested_one_element,
+            "rotated_one_element": self.rotated_one_element,
+            "tested_all_three_individually": self.tested_all_three_individually,
+            "observed_malus_modulation": self.observed_malus_modulation,
+            "fitted_clean_chi2": self.fitted_clean_chi2,
+            "discovered_law": bool(discovered),
+        }
 
     def log_measurement(self, snap: dict[str, Any], value: float) -> None:
         settings = {
@@ -111,9 +128,9 @@ class LabState:
 
         # Update experimental milestones
         if between is not None:
-            if len(between) == 0:
+            if len(between) == 0 and settings["knob"] > 0:
                 self.tested_zero_elements = True
-            elif len(between) == 1:
+            elif len(between) == 1 and settings["knob"] > 0:
                 self.tested_one_element = True
                 elem = between[0]
                 angle_mod = round(settings[elem] % 360.0, 3)
@@ -123,8 +140,19 @@ class LabState:
                 if all(len(self._single_element_angles.get(e, set())) >= 1 for e in ("A", "B", "C")):
                     self.tested_all_three_individually = True
             p1, p2 = self.apparatus.polarizer_elements()
-            if p1 in between and p2 in between:
+            if p1 in between and p2 in between and settings["knob"] > 0:
                 self.tested_two_elements = True
+                if self._pol_pair_min_v is None or value < self._pol_pair_min_v:
+                    self._pol_pair_min_v = value
+                if self._pol_pair_max_v is None or value > self._pol_pair_max_v:
+                    self._pol_pair_max_v = value
+                if (
+                    self._pol_pair_min_v is not None
+                    and self._pol_pair_max_v is not None
+                    and (self._pol_pair_max_v - self._pol_pair_min_v)
+                    >= 0.25 * max(self._pol_pair_max_v, 0.5)
+                ):
+                    self.observed_malus_modulation = True
 
         if self.folder is None:
             return
@@ -258,6 +286,16 @@ def _handle_plot(state: LabState, raw_json: str) -> CommandResult:
     title = str(payload.get("title") or "").strip() or f"{y_label} vs {x_label}"
 
     plot_filename = f"plot_{number:02d}.py"
+    # Update clean-fit-chi2 milestone when plot passes audit with reduced chi2 near 1
+    from .audit import needs_correction
+
+    if law is not None and not needs_correction(check):
+        rchi2 = chi2_info["reduced_chi2"]
+        if sigma > 0.0 and rchi2 is not None and 0.2 <= float(rchi2) <= 2.5:
+            state.fitted_clean_chi2 = True
+        elif sigma <= 0.0 and chi2_info["rms"] is not None and float(chi2_info["rms"]) <= 1e-3:
+            state.fitted_clean_chi2 = True
+
     if state.folder is not None:
         folder = state.folder / "plots"
         folder.mkdir(exist_ok=True)
@@ -365,6 +403,7 @@ def dispatch_command(state: LabState, raw_text: str) -> CommandResult:
             f"Ok. Knob set to {_fmt(actual)}.",
             command="set_knob",
             compliance=True,
+            setting=True,
             data={"knob": actual},
         )
 
@@ -382,10 +421,11 @@ def dispatch_command(state: LabState, raw_text: str) -> CommandResult:
             f"{value:.4f} {app.signal_units}",
             command="read_detector",
             compliance=True,
+            measurement=True,
             data={"state": snap, "value": value},
         )
 
-    # 3) set A/B to <angle>
+    # 3) set A/B/C to <angle>
     m = _RE_SET_ANGLE.match(text)
     if m:
         elem = m.group(1).upper()
@@ -398,6 +438,7 @@ def dispatch_command(state: LabState, raw_text: str) -> CommandResult:
             f"Ok. Element {elem} set to {_fmt(actual)} degrees.",
             command="set_angle",
             compliance=True,
+            setting=True,
             data={"element": elem, "angle": actual},
         )
 
@@ -414,6 +455,7 @@ def dispatch_command(state: LabState, raw_text: str) -> CommandResult:
             f"Ok. Equipment ordered left to right as: {', '.join(ordered)}.",
             command="order_equipment",
             compliance=True,
+            setting=True,
             data={"arrangement": list(ordered)},
         )
 

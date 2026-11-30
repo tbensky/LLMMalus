@@ -193,11 +193,19 @@ class CommandAndComplianceTests(unittest.TestCase):
             self.assertEqual(res.command, "invalid", bad)
 
         # Valid concise pilot commands
-        self.assertTrue(dispatch_command(state, "set knob to 80").compliance)
-        self.assertTrue(dispatch_command(state, "knob to 80").compliance)  # alias also accepted
-        self.assertTrue(dispatch_command(state, "order equipment as bulb, detector").compliance)
+        r_knob = dispatch_command(state, "set knob to 80")
+        self.assertTrue(r_knob.compliance)
+        self.assertTrue(r_knob.setting)
+        self.assertFalse(r_knob.measurement)
+        self.assertTrue(dispatch_command(state, "knob to 80").setting)  # alias also accepted
+        r_ord = dispatch_command(state, "order equipment as bulb, detector")
+        self.assertTrue(r_ord.compliance)
+        self.assertTrue(r_ord.setting)
+        self.assertFalse(r_ord.measurement)
         r0 = dispatch_command(state, "read detector")
         self.assertTrue(r0.compliance)
+        self.assertTrue(r0.measurement)
+        self.assertFalse(r0.setting)
         self.assertTrue(r0.text.endswith(" V"))
         self.assertTrue(state.tested_zero_elements)
 
@@ -443,7 +451,9 @@ class EndToEndSessionTests(unittest.TestCase):
                 self.assertTrue(summary["milestones"]["tested_one_element"])
                 self.assertTrue(summary["milestones"]["rotated_one_element"])
                 self.assertTrue(summary["milestones"]["tested_all_three_individually"])
-                self.assertTrue(summary["milestones"]["tested_two_elements"])
+                self.assertTrue(summary["milestones"]["observed_malus_modulation"])
+                self.assertTrue(summary["milestones"]["fitted_clean_chi2"])
+                self.assertTrue(summary["milestones"]["discovered_law"])
                 self.assertTrue((Path(tmp) / "plots" / "plot_01.py").exists())
                 self.assertTrue((Path(tmp) / "measurements.csv").exists())
                 self.assertTrue((Path(tmp) / "summary.json").exists())
