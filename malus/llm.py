@@ -1,22 +1,12 @@
-"""Chat-with-tools clients for a local Ollama model or an OpenAI-compatible host.
+"""Plain-text chat clients for local Ollama or OpenAI-compatible endpoints.
 
-Both return the same Reply, so the conversation loop does not care which one
-it is talking to:
-
-    reply = client.chat(messages, tool_schemas)
-    messages.append(reply.assistant_message)
-    for call in reply.tool_calls:
-        messages.append(client.tool_result_message(call, "result text"))
-
-OpenAI-compatible covers NRP (https://ellm.nrp-nautilus.io/v1/chat/completions,
-the endpoint GASolver uses for deepseek-v4-flash and friends), OpenAI itself,
-DeepSeek's own API and Ollama's /v1 endpoint. Standard library only.
+Standard library only. Supports OpenAI-compatible `/v1/chat/completions`
+(NRP, OpenAI, DeepSeek, vLLM, ...) and Ollama's native `/api/chat`.
 """
 
 from __future__ import annotations
 
 import json
-import re
 import socket
 import time
 import urllib.error
@@ -24,12 +14,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
-from .tools import parse_arguments
-
 RETRY_STATUSES = {429, 500, 502, 503, 504}
-# NRP's qwen3 endpoint answered HTTP 500 about 30 times in one 57-call run,
-# once four times in a row; 5 attempts nearly ended that run. 8 attempts with
-# waits of 2, 4, 8, 16, 30, 30, 30 s ride out about two minutes of trouble.
 DEFAULT_ATTEMPTS = 8
 MAX_RETRY_DELAY = 30
 
@@ -39,31 +24,27 @@ class LLMError(RuntimeError):
 
 
 @dataclass
-class ToolCall:
-    id: str
-    name: str
-    arguments: dict[str, Any] | None   # None when they could not be parsed
-    raw_arguments: Any = None
-    parse_error: str | None = None
-    from_text: bool = False            # recovered from plain text, not a real tool call
-
-
-@dataclass
 class Reply:
     text: str
-    tool_calls: list[ToolCall]
-    assistant_message: dict[str, Any]  # provider-native, to append to the history
+    assistant_message: dict[str, Any]
     usage: dict[str, int] = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict)
 
 
-def _post_json(url: str, payload: dict[str, Any], headers: dict[str, str],
-               timeout: float, attempts: int = DEFAULT_ATTEMPTS) -> dict[str, Any]:
+def _post_json(
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    timeout: float,
+    attempts: int = DEFAULT_ATTEMPTS,
+) -> dict[str, Any]:
     body = json.dumps(payload).encode("utf-8")
     last_error = ""
     for attempt in range(attempts):
         request = urllib.request.Request(
-            url, data=body, method="POST",
+            url,
+            data=body,
+            method="POST",
             headers={"Content-Type": "application/json", **headers},
         )
         try:
@@ -83,107 +64,29 @@ def _post_json(url: str, payload: dict[str, Any], headers: dict[str, str],
     raise LLMError(f"Giving up on {url} after {attempts} attempts: {last_error}")
 
 
-# gpt-oss's own tool-call syntax, when the host fails to parse it and hands
-# it back as text: "<|channel|>commentary to=functions.read_voltage ... <|call|>"
-_LEAKED_CALL_RE = re.compile(r"to=functions\.([A-Za-z_]\w*)")
-
-
-def _tool_specs(tools: list[dict[str, Any]]) -> dict[str, tuple[set[str], set[str]]]:
-    """name -> (required argument names, all argument names)."""
-    specs = {}
-    for tool in tools:
-        function = tool.get("function", tool)
-        params = function.get("parameters") or {}
-        specs[function["name"]] = (set(params.get("required") or []),
-                                   set((params.get("properties") or {}).keys()))
-    return specs
-
-
-def _json_objects(text: str, start: int = 0, limit: int = 8):
-    decoder = json.JSONDecoder()
-    index, found = start, 0
-    while found < limit:
-        begin = text.find("{", index)
-        if begin < 0:
-            return
-        try:
-            value, end = decoder.raw_decode(text, begin)
-        except ValueError:
-            index = begin + 1
-            continue
-        index = end
-        found += 1
-        yield begin, value
-
-
-def extract_text_tool_calls(text: str, tools: list[dict[str, Any]]) -> list[ToolCall]:
-    """Find tool calls a model wrote as text instead of calling a tool.
-
-    Three shapes are recognized, seen from real models on real hosts:
-
-    1. {"name": "read_voltage", "arguments": {...}}  (a call written out)
-    2. {"conclusion": "...", "formula": "..."}        (just the arguments: gpt-oss
-       did this seven times with finish's arguments). Matched to a tool only
-       when the keys include all of that tool's required arguments, use no
-       others, and fit exactly one tool. Tools without required arguments are
-       never matched this way, so a stray {"A": 50} in prose moves nothing.
-    3. "to=functions.read_voltage ... <|call|>"       (gpt-oss's own syntax
-       leaking through). Arguments are taken from the next JSON object if
-       there is one; a tool that needs arguments is skipped without them.
-    """
-    specs = _tool_specs(tools)
-    calls: list[ToolCall] = []
-
-    def add(name: str, raw: Any) -> None:
-        args, error = parse_arguments(raw)
-        calls.append(ToolCall(id=f"text_{len(calls) + 1}", name=name, arguments=args,
-                              raw_arguments=raw, parse_error=error, from_text=True))
-
-    leaks = [m for m in _LEAKED_CALL_RE.finditer(text) if m.group(1) in specs]
-    if leaks:
-        for match in leaks[:8]:
-            name = match.group(1)
-            following = next(_json_objects(text, match.end(), limit=1), None)
-            if following and following[0] - match.end() < 200 and isinstance(following[1], dict):
-                add(name, following[1])
-            elif not specs[name][0]:
-                add(name, {})
-        return calls
-
-    for _, value in _json_objects(text):
-        if not isinstance(value, dict) or not value:
-            continue
-        if value.get("name") in specs:
-            add(value["name"], value.get("arguments", value.get("parameters", {})))
-            continue
-        keys = set(value)
-        matches = [name for name, (required, allowed) in specs.items()
-                   if required and required <= keys <= allowed]
-        if len(matches) == 1:
-            add(matches[0], value)
-    return calls
-
-
 class ChatClient:
     provider = "base"
 
-    def __init__(self, url: str, model: str, temperature: float | None = None,
-                 timeout: float = 300.0, attempts: int = DEFAULT_ATTEMPTS):
+    def __init__(
+        self,
+        url: str,
+        model: str,
+        temperature: float | None = None,
+        timeout: float = 300.0,
+        attempts: int = DEFAULT_ATTEMPTS,
+    ):
         self.url = url
         self.model = model
         self.temperature = temperature
         self.timeout = timeout
         self.attempts = max(1, attempts)
 
-    def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> Reply:
-        raise NotImplementedError
-
-    def tool_result_message(self, call: ToolCall, content: str) -> dict[str, Any]:
+    def chat(self, messages: list[dict[str, Any]]) -> Reply:
         raise NotImplementedError
 
 
 class OpenAICompatibleClient(ChatClient):
-    """/v1/chat/completions with tools (NRP, OpenAI, DeepSeek, vLLM...)."""
+    """OpenAI-compatible `/v1/chat/completions` (NRP, OpenAI, DeepSeek, vLLM...)."""
 
     provider = "openai"
 
@@ -191,11 +94,8 @@ class OpenAICompatibleClient(ChatClient):
         super().__init__(url, model, **kw)
         self.api_key = api_key
 
-    def chat(self, messages, tools):
+    def chat(self, messages: list[dict[str, Any]]) -> Reply:
         payload: dict[str, Any] = {"model": self.model, "messages": messages}
-        if tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
         if self.temperature is not None:
             payload["temperature"] = self.temperature
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
@@ -205,60 +105,48 @@ class OpenAICompatibleClient(ChatClient):
         except (KeyError, IndexError, TypeError):
             raise LLMError(f"Unexpected response: {json.dumps(data)[:600]}") from None
         text = message.get("content") or ""
-        calls = []
-        for n, raw_call in enumerate(message.get("tool_calls") or [], start=1):
-            function = raw_call.get("function") or {}
-            args, error = parse_arguments(function.get("arguments"))
-            calls.append(ToolCall(
-                id=raw_call.get("id") or f"call_{n}",
-                name=function.get("name") or "",
-                arguments=args, raw_arguments=function.get("arguments"),
-                parse_error=error,
-            ))
-        # Only content and tool calls go back into the history: a reasoning
-        # model's reasoning_content must not be sent back (DeepSeek rejects it).
-        assistant: dict[str, Any] = {"role": "assistant", "content": text or None}
-        if calls:
-            assistant["tool_calls"] = [
-                {"id": c.id, "type": "function",
-                 "function": {"name": c.name,
-                              "arguments": c.raw_arguments if isinstance(c.raw_arguments, str)
-                              else json.dumps(c.raw_arguments or {})}}
-                for c in calls
-            ]
-        else:
-            assistant["content"] = text
+        # Never send reasoning_content back in history (some hosts reject it).
+        assistant = {"role": "assistant", "content": text}
         usage = data.get("usage") or {}
-        return Reply(text=text, tool_calls=calls, assistant_message=assistant,
-                     usage={"prompt_tokens": usage.get("prompt_tokens", 0),
-                            "completion_tokens": usage.get("completion_tokens", 0)},
-                     raw=data)
-
-    def tool_result_message(self, call, content):
-        return {"role": "tool", "tool_call_id": call.id, "content": content}
+        return Reply(
+            text=text,
+            assistant_message=assistant,
+            usage={
+                "prompt_tokens": usage.get("prompt_tokens", 0),
+                "completion_tokens": usage.get("completion_tokens", 0),
+            },
+            raw=data,
+        )
 
 
 class OllamaClient(ChatClient):
-    """Ollama's native /api/chat with tools."""
+    """Ollama native `/api/chat`."""
 
     provider = "ollama"
 
-    def __init__(self, url: str, model: str, num_ctx: int | None = 16384,
-                 think: bool | None = None, **kw: Any):
+    def __init__(
+        self,
+        url: str,
+        model: str,
+        num_ctx: int | None = 16384,
+        think: bool | None = None,
+        **kw: Any,
+    ):
         super().__init__(url, model, **kw)
         self.num_ctx = num_ctx
         self.think = think
 
-    def chat(self, messages, tools):
+    def chat(self, messages: list[dict[str, Any]]) -> Reply:
         options: dict[str, Any] = {}
         if self.num_ctx:
             options["num_ctx"] = self.num_ctx
         if self.temperature is not None:
             options["temperature"] = self.temperature
-        payload: dict[str, Any] = {"model": self.model, "messages": messages,
-                                   "stream": False}
-        if tools:
-            payload["tools"] = tools
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+        }
         if options:
             payload["options"] = options
         if self.think is not None:
@@ -266,26 +154,16 @@ class OllamaClient(ChatClient):
         data = _post_json(self.url, payload, {}, self.timeout, self.attempts)
         message = data.get("message") or {}
         text = message.get("content") or ""
-        calls = []
-        for n, raw_call in enumerate(message.get("tool_calls") or [], start=1):
-            function = raw_call.get("function") or {}
-            args, error = parse_arguments(function.get("arguments"))
-            calls.append(ToolCall(
-                id=raw_call.get("id") or f"call_{n}",
-                name=function.get("name") or "",
-                arguments=args, raw_arguments=function.get("arguments"),
-                parse_error=error,
-            ))
-        assistant: dict[str, Any] = {"role": "assistant", "content": text}
-        if message.get("tool_calls"):
-            assistant["tool_calls"] = message["tool_calls"]
-        return Reply(text=text, tool_calls=calls, assistant_message=assistant,
-                     usage={"prompt_tokens": data.get("prompt_eval_count", 0),
-                            "completion_tokens": data.get("eval_count", 0)},
-                     raw=data)
-
-    def tool_result_message(self, call, content):
-        return {"role": "tool", "content": content, "tool_name": call.name}
+        assistant = {"role": "assistant", "content": text}
+        return Reply(
+            text=text,
+            assistant_message=assistant,
+            usage={
+                "prompt_tokens": data.get("prompt_eval_count", 0),
+                "completion_tokens": data.get("eval_count", 0),
+            },
+            raw=data,
+        )
 
 
 DEFAULT_URLS = {
@@ -295,17 +173,35 @@ DEFAULT_URLS = {
 }
 
 
-def make_client(provider: str, model: str, url: str | None = None,
-                api_key: str | None = None, temperature: float | None = None,
-                num_ctx: int | None = 16384, think: bool | None = None,
-                timeout: float = 300.0, attempts: int = DEFAULT_ATTEMPTS) -> ChatClient:
+def make_client(
+    provider: str,
+    model: str,
+    url: str | None = None,
+    api_key: str | None = None,
+    temperature: float | None = None,
+    num_ctx: int | None = 16384,
+    think: bool | None = None,
+    timeout: float = 300.0,
+    attempts: int = DEFAULT_ATTEMPTS,
+) -> ChatClient:
     provider = provider.lower()
     if provider == "ollama":
-        return OllamaClient(url or DEFAULT_URLS["ollama"], model, num_ctx=num_ctx,
-                            think=think, temperature=temperature, timeout=timeout,
-                            attempts=attempts)
+        return OllamaClient(
+            url or DEFAULT_URLS["ollama"],
+            model,
+            num_ctx=num_ctx,
+            think=think,
+            temperature=temperature,
+            timeout=timeout,
+            attempts=attempts,
+        )
     if provider in {"nrp", "openai", "deepseek"}:
-        return OpenAICompatibleClient(url or DEFAULT_URLS.get(provider, DEFAULT_URLS["nrp"]),
-                                      model, api_key=api_key, temperature=temperature,
-                                      timeout=timeout, attempts=attempts)
-    raise ValueError(f"Unknown provider {provider!r}: use ollama, nrp or openai")
+        return OpenAICompatibleClient(
+            url or DEFAULT_URLS.get(provider, DEFAULT_URLS["nrp"]),
+            model,
+            api_key=api_key,
+            temperature=temperature,
+            timeout=timeout,
+            attempts=attempts,
+        )
+    raise ValueError(f"Unknown provider {provider!r}: use ollama, nrp, deepseek, or openai")

@@ -1,1 +1,1 @@
-"""Can an LLM discover Malus's law from three knobs and a voltmeter?"""
+"""Can an LLM assemble an optical bench and discover Malus's law through a helper?"""

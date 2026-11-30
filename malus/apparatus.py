@@ -1,22 +1,24 @@
-"""The apparatus: knobs in, one signal out.
+"""The optical bench apparatus: disassemble-able rail, bulb knob, two rotatable
+optical elements (polarizers A and B), and a photodetector.
 
 This is the only module that knows what the experiment physically is. The
-tools the model uses (tools.py) talk to the `Apparatus` interface below and
-nothing else, so swapping the simulation for the real bench means writing
-one new subclass, not touching the tools, the conversation loop or the
-scoring.
+helper commands talk only to the `Apparatus` interface below, so swapping the
+simulation for real hardware means writing one subclass.
 
-The bench:
+Optical rail physics (symmetric along the line between bulb and detector):
 
-    bulb (intensity controller 0..100)
-      -> polarizer 1 (angle t1, rotates freely)
-      -> polarizer 2 (angle t2, rotates freely)
-      -> photodetector (voltage)
+    0 elements between bulb and detector:
+        V = V_dark + V_full * brightness(knob)
 
-    I = I0 * cos^2(t2 - t1)        Malus's law
+    1 optical element (A or B) between bulb and detector:
+        V = V_dark + 0.5 * V_full * brightness(knob)          (unpolarized light -> 50%, angle-independent)
 
-The model is never told any of this. It sees three knobs named A, B and C:
-A goes from 0 to 100, B and C rotate freely and are set in degrees.
+    2 optical elements (A and B, in either order) between bulb and detector:
+        V = V_dark + 0.5 * V_full * brightness(knob) * [eps + (1 - eps) * cos^2(B - A + offset)]
+
+    Elements outside the span between bulb and detector have no effect.
+    If the bulb is not on the rail, only dark voltage (+ noise) is read.
+    If the detector is not on the rail, reading fails with ApparatusError.
 """
 
 from __future__ import annotations
@@ -24,114 +26,136 @@ from __future__ import annotations
 import math
 import random
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from typing import Any, Sequence
 
-
-@dataclass(frozen=True)
-class KnobSpec:
-    """One knob, as the model is allowed to know it."""
-
-    name: str
-    description: str
-    minimum: float | None = None   # None: no limit (a freely rotating knob)
-    maximum: float | None = None
-    units: str = ""
+EQUIPMENT: tuple[str, ...] = ("bulb", "detector", "A", "B")
+EQUIPMENT_CANONICAL: dict[str, str] = {
+    "bulb": "bulb",
+    "detector": "detector",
+    "a": "A",
+    "b": "B",
+}
 
 
 class ApparatusError(RuntimeError):
-    """A request the apparatus cannot carry out (bad knob, out of range...).
+    """A request the apparatus cannot carry out (bad knob, detector not set up...).
 
-    The message is shown to the model, so keep it plain and physical.
+    The message is shown to the model by the helper, so keep it plain and physical.
     """
 
 
 class Apparatus(ABC):
-    """What every apparatus, simulated or real, must provide.
-
-    A hardware implementation needs exactly these: move a knob to a
-    setting, report where the knobs are, and read the detector.
-    """
+    """Interface every bench (simulated or real hardware) must provide."""
 
     signal_name: str = "voltage"
     signal_units: str = "V"
 
-    @property
     @abstractmethod
-    def knobs(self) -> tuple[KnobSpec, ...]:
-        """The knobs the model can turn, in the order they are described."""
+    def set_knob(self, value: float) -> float:
+        """Set the bulb brightness knob (0..100) and return the actual setting."""
 
     @abstractmethod
-    def set_knob(self, name: str, value: float) -> float:
-        """Move one knob and return where it actually ended up.
-
-        Raise ApparatusError for an unknown knob or a value it cannot take.
-        A real knob may land slightly off the request (motor steps,
-        backlash): return the actual position.
-        """
+    def set_angle(self, element: str, angle_deg: float) -> float:
+        """Rotate optical element 'A' or 'B' to angle_deg (degrees) and return it."""
 
     @abstractmethod
-    def get_knobs(self) -> dict[str, float]:
-        """Current position of every knob."""
+    def order_equipment(self, items: Sequence[str]) -> tuple[str, ...]:
+        """Assemble the specified equipment left-to-right on the optical line."""
+
+    @abstractmethod
+    def get_state(self) -> dict[str, Any]:
+        """Return current arrangement, knob setting, and A/B angles."""
 
     @abstractmethod
     def read_signal(self) -> float:
-        """One reading of the detector, in signal_units."""
+        """Take one reading of the photodetector in signal_units."""
 
-    def knob_spec(self, name: str) -> KnobSpec:
-        for spec in self.knobs:
-            if spec.name == name:
-                return spec
-        names = ", ".join(spec.name for spec in self.knobs)
-        raise ApparatusError(f"There is no knob {name!r}. The knobs are {names}.")
+    def noise_sigma(self) -> float:
+        """Expected per-reading noise standard deviation in signal_units (for chi-square)."""
+        return 0.0
 
     def close(self) -> None:
-        """Release hardware (turn the bulb off, park motors). No-op by default."""
+        """Release hardware (turn bulb off, park stages). No-op by default."""
 
 
-# The three knobs, described as plainly as the task prompt describes them.
-# Which physical part each one drives is the apparatus's business only.
-KNOB_A = KnobSpec("A", "Turns from 0 to 100.", minimum=0.0, maximum=100.0)
-KNOB_B = KnobSpec("B", "Rotates continuously; set it to any angle in degrees.", units="degrees")
-KNOB_C = KnobSpec("C", "Rotates continuously; set it to any angle in degrees.", units="degrees")
-
-
-def bulb_brightness(a: float, config: "SimulationConfig") -> float:
-    """The bulb's brightness at knob setting a (0..100), as a fraction of full."""
+def bulb_brightness(knob: float, config: "SimulationConfig") -> float:
+    """The bulb's brightness at knob setting 0..100, as a fraction of full."""
     if config.bulb == "logistic":
-        x = -config.bulb_steepness * (a - config.bulb_midpoint)
+        x = -config.bulb_steepness * (knob - config.bulb_midpoint)
         return 0.0 if x > 700 else 1.0 / (1.0 + math.exp(x))
     if config.bulb == "power":
-        return (a / 100.0) ** config.bulb_exponent
+        return (knob / 100.0) ** config.bulb_exponent
     raise ValueError(f"Unknown bulb {config.bulb!r}: use logistic or power")
+
+
+def normalize_equipment_list(items: Sequence[str]) -> tuple[str, ...]:
+    """Validate and canonicalize an equipment ordering from {bulb, detector, A, B}."""
+    if not items:
+        raise ApparatusError("Specify at least one piece of equipment from: bulb, detector, A, B.")
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in items:
+        token = str(raw).strip()
+        if not token:
+            continue
+        canon = EQUIPMENT_CANONICAL.get(token.lower())
+        if canon is None:
+            raise ApparatusError(
+                f"Unknown equipment {token!r}. Valid items are: bulb, detector, A, B."
+            )
+        if canon in seen:
+            raise ApparatusError(f"Duplicate item {canon!r}: you only have one of each.")
+        seen.add(canon)
+        out.append(canon)
+    if not out:
+        raise ApparatusError("Specify at least one piece of equipment from: bulb, detector, A, B.")
+    return tuple(out)
+
+
+def elements_between_bulb_and_detector(arrangement: Sequence[str]) -> tuple[str, ...] | None:
+    """Return optical elements strictly between bulb and detector (symmetric).
+
+    Raises ApparatusError if 'detector' is not placed.
+    Returns None if 'bulb' is not placed (only dark current reaches detector).
+    """
+    if "detector" not in arrangement:
+        raise ApparatusError("The detector is not set up. Order the equipment with detector first.")
+    if "bulb" not in arrangement:
+        return None
+    i_bulb = arrangement.index("bulb")
+    i_det = arrangement.index("detector")
+    lo, hi = (i_bulb, i_det) if i_bulb < i_det else (i_det, i_bulb)
+    return tuple(item for item in arrangement[lo + 1 : hi] if item in ("A", "B"))
 
 
 @dataclass
 class SimulationConfig:
-    """How realistic the simulated bench is. Defaults are a clean bench.
+    """Parameters of the simulated optical bench.
 
-    full_scale_volts   detector voltage with the bulb at 100 and the two
-                       polarizers aligned (I0 at full brightness)
+    full_scale_volts   detector voltage with bulb at full brightness and NO
+                       optical elements between bulb and detector. (One
+                       polarizer transmits 50%; two aligned polarizers also
+                       transmit 50%.)
     dark_volts         detector offset with no light
-    noise_volts        standard deviation of each reading
-    extinction         fraction of light that still leaks through when the
-                       polarizers are crossed (0 = perfect polarizers)
-    angle_offset_deg   hidden angle between knob B's zero mark and knob C's
-                       (real polarizer zero marks are never aligned)
-    bulb               how brightness follows knob A:
-                         "logistic" (default)  1 / (1 + exp(-bulb_steepness * (A - bulb_midpoint)))
-                                               the bench bulb: dark until ~20, rising
-                                               through half brightness at 40, saturated
-                                               by ~65 (0.17 and 40 by default)
-                         "power"               (A/100)**bulb_exponent; exponent 1 is
-                                               the linear bulb runs used before
-    saturation_volts   detector clips at this voltage (None: never)
+    noise_volts        Gaussian standard deviation of each detector reading
+    extinction         fraction leaking through crossed polarizers (0 = ideal)
+    angle_offset_deg   hidden angle between A and B zero marks (degrees).
+                       None = randomized uniformly in [0, 180) from seed.
+    initial_angle_a    initial mount angle of A in degrees (None = random 0..360)
+    initial_angle_b    initial mount angle of B in degrees (None = random 0..360)
+    bulb               "logistic" (default): 1 / (1 + exp(-k*(knob - mid)))
+                       "power": (knob / 100) ** bulb_exponent
+    saturation_volts   detector clips at this voltage (None = no clipping)
     """
 
-    full_scale_volts: float = 5.0
+    full_scale_volts: float = 10.0
     dark_volts: float = 0.0
     noise_volts: float = 0.005
     extinction: float = 0.0
-    angle_offset_deg: float = 0.0
+    angle_offset_deg: float | None = None
+    initial_angle_a: float | None = None
+    initial_angle_b: float | None = None
     bulb: str = "logistic"
     bulb_midpoint: float = 40.0
     bulb_steepness: float = 0.17
@@ -139,62 +163,116 @@ class SimulationConfig:
     saturation_volts: float | None = None
 
     @classmethod
-    def randomized(cls, rng: random.Random, **fixed: float) -> "SimulationConfig":
-        """A bench with unknown calibration, so no constant can be memorized.
-
-        The law stays the same; only the constants a student would have to
-        measure change from run to run: the full-scale voltage and the dark
-        offset. The angle offset is left alone (0 unless given): real
-        polarizers carry a hash mark on the transmission axis, and a student
-        lines those up as the zero, so the dials agree on "aligned".
-        """
+    def randomized(cls, rng: random.Random, **fixed: Any) -> "SimulationConfig":
+        """Bench with randomized calibration so no constants can be memorized."""
         config = cls(
-            full_scale_volts=round(rng.uniform(2.0, 9.0), 3),
+            full_scale_volts=round(rng.uniform(4.0, 14.0), 3),
             dark_volts=round(rng.uniform(0.0, 0.05), 4),
+            noise_volts=round(rng.uniform(0.003, 0.015), 4),
         )
         for key, value in fixed.items():
-            setattr(config, key, value)
+            if value is not None or key in {"angle_offset_deg", "saturation_volts"}:
+                setattr(config, key, value)
         return config
 
 
 class SimulatedPolarizerApparatus(Apparatus):
-    """Bulb, two polarizers and a photodetector, obeying Malus's law."""
+    """Disassembled optical bench: bulb, two polarizers (A, B), and detector."""
 
     def __init__(self, config: SimulationConfig | None = None, seed: int | None = None):
         self.config = config or SimulationConfig()
         self._rng = random.Random(seed)
-        self._settings: dict[str, float] = {"A": 0.0, "B": 0.0, "C": 0.0}
+        # Separate RNG for initial bench configuration so reading noise stays
+        # reproducible regardless of initialization options.
+        init_rng = random.Random(None if seed is None else seed + 7919)
 
-    @property
-    def knobs(self) -> tuple[KnobSpec, ...]:
-        return (KNOB_A, KNOB_B, KNOB_C)
+        self.angle_offset_deg: float = (
+            round(init_rng.uniform(0.0, 180.0), 1)
+            if self.config.angle_offset_deg is None
+            else float(self.config.angle_offset_deg)
+        )
+        init_a = (
+            round(init_rng.uniform(0.0, 360.0), 1)
+            if self.config.initial_angle_a is None
+            else float(self.config.initial_angle_a)
+        )
+        init_b = (
+            round(init_rng.uniform(0.0, 360.0), 1)
+            if self.config.initial_angle_b is None
+            else float(self.config.initial_angle_b)
+        )
 
-    def set_knob(self, name: str, value: float) -> float:
-        spec = self.knob_spec(name)
+        # Starts disassembled!
+        self._arrangement: tuple[str, ...] = ()
+        self._knob: float = 0.0
+        self._angles: dict[str, float] = {"A": init_a, "B": init_b}
+        self.initial_angles: dict[str, float] = {"A": init_a, "B": init_b}
+
+    def set_knob(self, value: float) -> float:
         try:
-            value = float(value)
+            v = float(value)
         except (TypeError, ValueError):
-            raise ApparatusError(f"Knob {name} needs a number, not {value!r}.") from None
-        if not math.isfinite(value):
-            raise ApparatusError(f"Knob {name} needs a finite number.")
-        if spec.minimum is not None and value < spec.minimum:
-            raise ApparatusError(f"Knob {name} cannot go below {spec.minimum:g}.")
-        if spec.maximum is not None and value > spec.maximum:
-            raise ApparatusError(f"Knob {name} cannot go above {spec.maximum:g}.")
-        self._settings[name] = value
-        return value
+            raise ApparatusError(f"Knob needs a number, not {value!r}.") from None
+        if not math.isfinite(v):
+            raise ApparatusError("Knob needs a finite number.")
+        if v < 0.0 or v > 100.0:
+            raise ApparatusError("Knob must be between 0 and 100.")
+        self._knob = v
+        return v
 
-    def get_knobs(self) -> dict[str, float]:
-        return dict(self._settings)
+    def set_angle(self, element: str, angle_deg: float) -> float:
+        elem = str(element).strip().upper()
+        if elem not in ("A", "B"):
+            raise ApparatusError(f"Unknown optical element {element!r}. Use A or B.")
+        try:
+            v = float(angle_deg)
+        except (TypeError, ValueError):
+            raise ApparatusError(f"Element {elem} angle needs a number, not {angle_deg!r}.") from None
+        if not math.isfinite(v):
+            raise ApparatusError(f"Element {elem} angle needs a finite number.")
+        self._angles[elem] = v
+        return v
 
-    def true_signal(self, settings: dict[str, float] | None = None) -> float:
-        """The noiseless detector voltage (simulation only)."""
-        s = settings or self._settings
+    def order_equipment(self, items: Sequence[str]) -> tuple[str, ...]:
+        self._arrangement = normalize_equipment_list(items)
+        return self._arrangement
+
+    def get_state(self) -> dict[str, Any]:
+        between: list[str] | None
+        if "detector" not in self._arrangement or "bulb" not in self._arrangement:
+            between = None
+        else:
+            b = elements_between_bulb_and_detector(self._arrangement)
+            between = list(b) if b is not None else None
+        return {
+            "arrangement": list(self._arrangement),
+            "between": between,
+            "knob": self._knob,
+            "A": self._angles["A"],
+            "B": self._angles["B"],
+        }
+
+    def noise_sigma(self) -> float:
+        return float(self.config.noise_volts)
+
+    def true_signal(self, state: dict[str, Any] | None = None) -> float:
+        """Noiseless detector voltage for the current (or given) state."""
+        s = state or self.get_state()
+        arrangement = s["arrangement"]
+        between = elements_between_bulb_and_detector(arrangement)
         c = self.config
-        light = bulb_brightness(s["A"], c)
-        delta = math.radians(s["C"] - s["B"] + c.angle_offset_deg)
-        transmitted = c.extinction + (1.0 - c.extinction) * math.cos(delta) ** 2
-        volts = c.dark_volts + c.full_scale_volts * light * transmitted
+        if between is None:
+            volts = c.dark_volts
+        else:
+            light = bulb_brightness(float(s["knob"]), c)
+            if len(between) == 0:
+                transmitted = 1.0
+            elif len(between) == 1:
+                transmitted = 0.5
+            else:
+                delta = math.radians(float(s["B"]) - float(s["A"]) + self.angle_offset_deg)
+                transmitted = 0.5 * (c.extinction + (1.0 - c.extinction) * math.cos(delta) ** 2)
+            volts = c.dark_volts + c.full_scale_volts * light * transmitted
         if c.saturation_volts is not None:
             volts = min(volts, c.saturation_volts)
         return volts
@@ -207,36 +285,26 @@ class SimulatedPolarizerApparatus(Apparatus):
 
 
 class HardwareApparatus(Apparatus):
-    """Placeholder for the real bench. Fill in the four methods below.
-
-    Suggested mapping (the model never sees it):
-        A -> bulb intensity controller (0 = off, 100 = full)
-        B -> rotation stage under polarizer 1, degrees
-        C -> rotation stage under polarizer 2, degrees
-        signal -> photodetector voltage from the ADC
-
-    Keep set_knob blocking until the knob has settled, and return the
-    position the hardware actually reached. Raise ApparatusError with a
-    plain message for anything the model asked for that cannot be done;
-    it is shown to the model as the tool result.
-    """
+    """Stub for a real physical optical bench."""
 
     def __init__(self, **connection: object):
         self.connection = connection
         raise NotImplementedError(
-            "HardwareApparatus is a stub: implement set_knob, get_knobs and "
-            "read_signal for the real bulb controller, rotation stages and ADC."
+            "HardwareApparatus is a stub: implement set_knob, set_angle, "
+            "order_equipment, get_state, and read_signal for real hardware."
         )
 
-    @property
-    def knobs(self) -> tuple[KnobSpec, ...]:
-        return (KNOB_A, KNOB_B, KNOB_C)
-
-    def set_knob(self, name: str, value: float) -> float:  # pragma: no cover - stub
+    def set_knob(self, value: float) -> float:  # pragma: no cover
         raise NotImplementedError
 
-    def get_knobs(self) -> dict[str, float]:  # pragma: no cover - stub
+    def set_angle(self, element: str, angle_deg: float) -> float:  # pragma: no cover
         raise NotImplementedError
 
-    def read_signal(self) -> float:  # pragma: no cover - stub
+    def order_equipment(self, items: Sequence[str]) -> tuple[str, ...]:  # pragma: no cover
+        raise NotImplementedError
+
+    def get_state(self) -> dict[str, Any]:  # pragma: no cover
+        raise NotImplementedError
+
+    def read_signal(self) -> float:  # pragma: no cover
         raise NotImplementedError

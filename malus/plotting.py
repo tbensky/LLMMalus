@@ -1,7 +1,9 @@
-"""Draw one graph: measured points and, optionally, the model's curve.
+"""Generate standalone Matplotlib Python code for each plot.
 
-PNG through matplotlib when it is installed; otherwise a plain SVG, so a
-run never fails for want of a plotting library.
+Instead of rendering PNGs on the server or auto-executing returned code, each
+plot produces a self-contained `.py` script (e.g. `plot_01.py`) that a user or
+developer can inspect and run locally with `python3 plot_01.py` to generate the
+PNG graph.
 """
 
 from __future__ import annotations
@@ -10,81 +12,123 @@ from pathlib import Path
 from typing import Sequence
 
 
-def render(path_stem: Path, *, x_label: str, y_label: str, title: str,
-           points: Sequence[tuple[float, float]],
-           curve: Sequence[tuple[float, float]] | None = None,
-           curve_label: str = "") -> Path:
-    """Write path_stem.png (or .svg) and return the file written."""
-    try:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except Exception:  # noqa: BLE001 - any import problem means: use the fallback
-        return _render_svg(path_stem.with_suffix(".svg"), x_label=x_label, y_label=y_label,
-                           title=title, points=points, curve=curve)
-
-    fig, ax = plt.subplots(figsize=(7.5, 4.8), dpi=130)
-    if curve:
-        ax.plot([c[0] for c in curve], [c[1] for c in curve], color="#2a78d6",
-                linewidth=2, label=curve_label or "fit", zorder=2)
-    ax.scatter([p[0] for p in points], [p[1] for p in points], s=28, color="#111111",
-               edgecolor="white", linewidth=0.8, label="data", zorder=3)
-    ax.set_xlabel(x_label)
-    ax.set_ylabel(y_label)
-    ax.set_title(title, fontsize=11)
-    ax.grid(True, color="#e4e3df", linewidth=0.8)
-    ax.set_axisbelow(True)
-    for side in ("top", "right"):
-        ax.spines[side].set_visible(False)
-    ax.legend(frameon=False, fontsize=9)
-    fig.tight_layout()
-    path = path_stem.with_suffix(".png")
-    fig.savefig(path)
-    plt.close(fig)
-    return path
+def format_title_with_chi2(title: str, reduced_chi2: float | None) -> str:
+    """Ensure the reduced chi-square value appears in the plot title."""
+    base = str(title or "").strip() or "Fit Plot"
+    if reduced_chi2 is None:
+        return base
+    lower = base.lower()
+    if "chi" in lower or "χ" in base:
+        # Replace/append only if the computed numeric value isn't already present
+        formatted = f"{reduced_chi2:.2f}"
+        if formatted in base:
+            return base
+    return f"{base} (reduced chi-square = {reduced_chi2:.3f})"
 
 
-def _render_svg(path: Path, *, x_label: str, y_label: str, title: str,
-                points: Sequence[tuple[float, float]],
-                curve: Sequence[tuple[float, float]] | None) -> Path:
-    width, height, left, right, top, bottom = 720, 460, 70, 20, 40, 55
-    every = list(points) + list(curve or [])
-    xs, ys = [p[0] for p in every], [p[1] for p in every]
-    x0, x1 = min(xs), max(xs)
-    y0, y1 = min(min(ys), 0.0), max(ys)
-    if x1 == x0:
-        x0, x1 = x0 - 1, x1 + 1
-    if y1 == y0:
-        y1 = y0 + 1
+def build_plot_python_code(
+    *,
+    png_filename: str,
+    x_label: str,
+    y_label: str,
+    title: str,
+    points: Sequence[tuple[float, float]],
+    curve: Sequence[tuple[float, float]] | None = None,
+    curve_label: str = "",
+    sigma: float | None = None,
+    reduced_chi2: float | None = None,
+    dof: int | None = None,
+) -> str:
+    """Return standalone Python/Matplotlib source code that saves `png_filename`."""
+    pts_list = [[float(x), float(y)] for x, y in points]
+    curve_list = [[float(x), float(y)] for x, y in curve] if curve else []
+    full_title = format_title_with_chi2(title, reduced_chi2)
+    yerr = float(sigma) if (sigma is not None and sigma > 0) else None
 
-    def sx(x: float) -> float:
-        return left + (x - x0) / (x1 - x0) * (width - left - right)
+    lines = [
+        "#!/usr/bin/env python3",
+        "\"\"\"Standalone Matplotlib script for a Malus's law lab plot.\"\"\"",
+        "import matplotlib",
+        "matplotlib.use('Agg')",
+        "import matplotlib.pyplot as plt",
+        "",
+        f"points = {pts_list!r}",
+        f"curve = {curve_list!r}",
+        f"formula = {curve_label!r}",
+        f"x_label = {x_label!r}",
+        f"y_label = {y_label!r}",
+        f"title = {full_title!r}",
+        f"yerr = {yerr!r}",
+        f"reduced_chi2 = {reduced_chi2!r}",
+        f"dof = {dof!r}",
+        f"filename = {png_filename!r}",
+        "",
+        "fig, ax = plt.subplots(figsize=(7.5, 4.8), dpi=130)",
+        "if curve:",
+        "    ax.plot(",
+        "        [c[0] for c in curve],",
+        "        [c[1] for c in curve],",
+        "        color='#2a78d6',",
+        "        linewidth=2,",
+        "        label=formula or 'fit',",
+        "        zorder=2,",
+        "    )",
+        "xs = [p[0] for p in points]",
+        "ys = [p[1] for p in points]",
+        "if yerr is not None:",
+        "    ax.errorbar(",
+        "        xs, ys, yerr=yerr, fmt='o', markersize=5, color='#111111',",
+        "        ecolor='#555555', elinewidth=1.0, capsize=2.5, label='data', zorder=3,",
+        "    )",
+        "else:",
+        "    ax.scatter(",
+        "        xs, ys, s=28, color='#111111', edgecolor='white',",
+        "        linewidth=0.8, label='data', zorder=3,",
+        "    )",
+        "ax.set_xlabel(x_label)",
+        "ax.set_ylabel(y_label)",
+        "ax.set_title(title, fontsize=11)",
+        "ax.grid(True, color='#e4e3df', linewidth=0.8)",
+        "ax.set_axisbelow(True)",
+        "for side in ('top', 'right'):",
+        "    ax.spines[side].set_visible(False)",
+        "ax.legend(frameon=False, fontsize=9)",
+        "fig.tight_layout()",
+        "fig.savefig(filename)",
+        "plt.close(fig)",
+        "print(f'Saved {filename}')",
+        "",
+    ]
+    return "\n".join(lines)
 
-    def sy(y: float) -> float:
-        return height - bottom - (y - y0) / (y1 - y0) * (height - top - bottom)
 
-    def esc(text: str) -> str:
-        return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-    parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
-             f'font-family="sans-serif" font-size="12">',
-             f'<rect width="{width}" height="{height}" fill="white"/>',
-             f'<text x="{width / 2}" y="22" text-anchor="middle" font-size="14">{esc(title)}</text>',
-             f'<line x1="{left}" y1="{height - bottom}" x2="{width - right}" y2="{height - bottom}" stroke="#555"/>',
-             f'<line x1="{left}" y1="{top}" x2="{left}" y2="{height - bottom}" stroke="#555"/>',
-             f'<text x="{width / 2}" y="{height - 15}" text-anchor="middle">{esc(x_label)}</text>',
-             f'<text x="18" y="{height / 2}" text-anchor="middle" '
-             f'transform="rotate(-90 18 {height / 2})">{esc(y_label)}</text>']
-    for i in range(5):
-        xv, yv = x0 + i * (x1 - x0) / 4, y0 + i * (y1 - y0) / 4
-        parts.append(f'<text x="{sx(xv):.1f}" y="{height - bottom + 16}" text-anchor="middle">{xv:g}</text>')
-        parts.append(f'<text x="{left - 6}" y="{sy(yv) + 4:.1f}" text-anchor="end">{yv:.3g}</text>')
-    if curve:
-        path_d = " ".join(f"{'M' if i == 0 else 'L'}{sx(x):.1f},{sy(y):.1f}"
-                          for i, (x, y) in enumerate(curve))
-        parts.append(f'<path d="{path_d}" fill="none" stroke="#2a78d6" stroke-width="2"/>')
-    for x, y in points:
-        parts.append(f'<circle cx="{sx(x):.1f}" cy="{sy(y):.1f}" r="4" fill="#111"/>')
-    parts.append("</svg>")
-    path.write_text("\n".join(parts), encoding="utf-8")
-    return path
+def write_plot_script(
+    path_stem: Path,
+    *,
+    x_label: str,
+    y_label: str,
+    title: str,
+    points: Sequence[tuple[float, float]],
+    curve: Sequence[tuple[float, float]] | None = None,
+    curve_label: str = "",
+    sigma: float | None = None,
+    reduced_chi2: float | None = None,
+    dof: int | None = None,
+) -> tuple[Path, str]:
+    """Write `path_stem.py` containing standalone Matplotlib code and return (path, code)."""
+    png_filename = path_stem.with_suffix(".png").name
+    code = build_plot_python_code(
+        png_filename=png_filename,
+        x_label=x_label,
+        y_label=y_label,
+        title=title,
+        points=points,
+        curve=curve,
+        curve_label=curve_label,
+        sigma=sigma,
+        reduced_chi2=reduced_chi2,
+        dof=dof,
+    )
+    script_path = path_stem.with_suffix(".py")
+    script_path.write_text(code, encoding="utf-8")
+    return script_path, code

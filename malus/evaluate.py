@@ -1,10 +1,11 @@
-"""Check the law the model hands in against fresh measurements.
+"""Safe formula compilation, reduced chi-square computation, and holdout scoring.
 
-finish() asks for the law as a Python expression in A, B and C. Here it is
-parsed with a whitelist (numbers, the knob names, arithmetic and functions
-from the math module; nothing else), then compared with new readings taken
-at random knob settings the model never chose. The readings come from the
-apparatus, so the same check works on the real bench.
+The model submits 1D curve fits f(x) via `plot`. Here:
+- `compile_formula` parses f(x) using a strict AST whitelist (numbers, variables,
+  basic arithmetic, and `math` functions; no builtins or attribute escapes).
+- `compute_reduced_chi2` computes chi^2 / dof using the apparatus noise sigma.
+- `score_final_plot` checks the model's final curve fit against fresh holdout
+  readings from the apparatus with both optical elements between bulb and detector.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ import random
 import re
 import statistics
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from .apparatus import Apparatus
 
@@ -35,15 +36,10 @@ class FormulaError(ValueError):
 
 
 def normalize_formula(text: str) -> str:
-    """Accept the usual ways a law gets written down.
-
-    'V = ...' / 'V(A,B,C) = ...' lose the left-hand side, '^' becomes '**'
-    (nobody means bitwise xor in a physics law), and a trailing period or a
-    surrounding code fence is dropped.
-    """
+    """Normalize common physics formula formatting into a Python expression."""
     expr = str(text or "")
     previous = None
-    while expr != previous:          # peel fences, periods and spaces in any order
+    while expr != previous:
         previous = expr
         expr = expr.strip().strip("`").rstrip(".")
     if expr.lower().startswith("python"):
@@ -53,7 +49,7 @@ def normalize_formula(text: str) -> str:
 
 
 class _FloatConstants(ast.NodeTransformer):
-    """Make integer literals floats, so 10**10**10 overflows instead of hanging."""
+    """Make integer literals floats so runaway powers overflow instead of hanging."""
 
     def visit_Constant(self, node: ast.Constant) -> ast.AST:
         if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
@@ -61,7 +57,7 @@ class _FloatConstants(ast.NodeTransformer):
         return ast.copy_location(ast.Constant(float(node.value)), node)
 
 
-def compile_formula(text: str, variables: tuple[str, ...] = ("A", "B", "C")) -> Callable[..., float]:
+def compile_formula(text: str, variables: tuple[str, ...] = ("x",)) -> Callable[..., float]:
     expr = normalize_formula(text)
     if not expr:
         raise FormulaError("No formula was given.")
@@ -74,7 +70,8 @@ def compile_formula(text: str, variables: tuple[str, ...] = ("A", "B", "C")) -> 
         if not isinstance(node, _ALLOWED_NODES):
             raise FormulaError(f"{type(node).__name__} is not allowed in a formula.")
         if isinstance(node, ast.Name) and node.id not in allowed_names:
-            raise FormulaError(f"Unknown name {node.id!r}; use A, B, C and math functions.")
+            vars_text = ", ".join(variables)
+            raise FormulaError(f"Unknown name {node.id!r}; use {vars_text} and math functions.")
         if isinstance(node, ast.Attribute):
             if not (isinstance(node.value, ast.Name) and node.value.id == "math"
                     and node.attr in _MATH_NAMES):
@@ -83,8 +80,12 @@ def compile_formula(text: str, variables: tuple[str, ...] = ("A", "B", "C")) -> 
             raise FormulaError("Keyword arguments are not allowed in a formula.")
     tree = ast.fix_missing_locations(_FloatConstants().visit(tree))
     code = compile(tree, "<formula>", "eval")
-    namespace: dict[str, Any] = {"__builtins__": {}, **_MATH_NAMES, **_EXTRA_FUNCS,
-                                 "math": SimpleNamespace(**_MATH_NAMES)}
+    namespace: dict[str, Any] = {
+        "__builtins__": {},
+        **_MATH_NAMES,
+        **_EXTRA_FUNCS,
+        "math": SimpleNamespace(**_MATH_NAMES),
+    }
 
     def evaluate(*values: float) -> float:
         scope = dict(namespace)
@@ -95,75 +96,258 @@ def compile_formula(text: str, variables: tuple[str, ...] = ("A", "B", "C")) -> 
     return evaluate
 
 
-def collect_holdout(apparatus: Apparatus, *, points: int = 40, samples: int = 3,
-                    seed: int | None = None) -> list[dict[str, float]]:
-    """Fresh readings at random knob settings the model never chose."""
-    rng = random.Random(seed)
-    rows = []
-    for _ in range(points):
-        settings = {}
-        for spec in apparatus.knobs:
-            low = spec.minimum if spec.minimum is not None else 0.0
-            high = spec.maximum if spec.maximum is not None else 360.0
-            settings[spec.name] = round(rng.uniform(low, high), 2)
-            apparatus.set_knob(spec.name, settings[spec.name])
-        measured = statistics.fmean(apparatus.read_signal() for _ in range(samples))
-        rows.append({**settings, "measured": measured})
-    return rows
+def estimate_param_count(formula: str) -> int:
+    """Estimate the number of fitted numeric parameters in a 1D fit expression.
 
-
-def score_formula(formula: str, apparatus: Apparatus, *, points: int = 40,
-                  samples: int = 3, seed: int | None = None,
-                  threshold: float = 0.05,
-                  holdout: list[dict[str, float]] | None = None) -> dict[str, Any]:
-    """Compare the formula with `points` fresh readings at random settings.
-
-    The score is the normalized RMS error: RMS(predicted - measured) divided
-    by the range of the measured voltages. `discovered` is nrmse <= threshold;
-    the default 5% passes a correct law with fitted constants and fails a
-    wrong functional form (cos instead of cos^2, a missing knob...).
-
-    Pass `holdout` (from collect_holdout) to score several formulas against
-    the same readings without measuring again.
+    Excludes structural exponents like `** 2` and degree/radian unit conversion
+    divisors like `/ 180` or `/ 360`.
     """
-    knob_names = tuple(k.name for k in apparatus.knobs)
-    result: dict[str, Any] = {"formula": formula, "normalized": normalize_formula(formula),
-                              "threshold": threshold, "discovered": False}
+    expr = normalize_formula(formula)
+    if not expr:
+        return 1
     try:
-        law = compile_formula(formula, knob_names)
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError:
+        return 2
+
+    skip_ids: set[int] = set()
+    for node in ast.walk(tree):
+        # Skip integer exponents like cos(x)**2
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+            rhs = node.right
+            if isinstance(rhs, ast.Constant) and isinstance(rhs.value, (int, float)):
+                if float(rhs.value) in {0.5, 1.0, 2.0, 3.0, 4.0}:
+                    skip_ids.add(id(rhs))
+        # Skip unit conversion divisors like pi / 180
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            rhs = node.right
+            if isinstance(rhs, ast.Constant) and isinstance(rhs.value, (int, float)):
+                if float(rhs.value) in {180.0, 360.0}:
+                    skip_ids.add(id(rhs))
+
+    count = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            if not isinstance(node.value, bool) and id(node) not in skip_ids:
+                count += 1
+    return max(1, count)
+
+
+def compute_reduced_chi2(
+    points: Sequence[tuple[float, float]],
+    curve_values: Sequence[float],
+    sigma: float,
+    formula: str,
+    n_params: int | None = None,
+) -> dict[str, Any]:
+    """Compute chi-square, degrees of freedom, reduced chi-square, and RMS."""
+    n = len(points)
+    if n == 0 or len(curve_values) != n:
+        return {
+            "n": n,
+            "n_params": 0,
+            "dof": 0,
+            "sigma": sigma,
+            "rms": None,
+            "chi2": None,
+            "reduced_chi2": None,
+        }
+    p = int(n_params) if n_params is not None else estimate_param_count(formula)
+    p = max(0, min(p, max(0, n - 1)))
+    dof = max(1, n - p)
+    residuals = [float(y) - float(c) for (_, y), c in zip(points, curve_values)]
+    rms = math.sqrt(sum(r * r for r in residuals) / n)
+    if sigma > 0.0:
+        chi2 = sum((r / sigma) ** 2 for r in residuals)
+        reduced_chi2 = chi2 / dof
+    else:
+        chi2 = None
+        reduced_chi2 = None
+    return {
+        "n": n,
+        "n_params": p,
+        "dof": dof,
+        "sigma": sigma,
+        "rms": rms,
+        "chi2": chi2,
+        "reduced_chi2": reduced_chi2,
+    }
+
+
+def _mode_float(values: Sequence[float], default: float) -> float:
+    if not values:
+        return default
+    counts: dict[float, int] = {}
+    for v in values:
+        key = round(float(v), 4)
+        counts[key] = counts.get(key, 0) + 1
+    return max(counts.items(), key=lambda kv: kv[1])[0]
+
+
+def score_final_plot(
+    plot_record: dict[str, Any] | None,
+    audit_check: dict[str, Any] | None,
+    apparatus: Apparatus,
+    *,
+    points: int = 40,
+    samples: int = 3,
+    seed: int | None = None,
+    threshold: float = 0.05,
+    chi2_min: float = 0.2,
+    chi2_max: float = 2.5,
+    data_failed: bool = False,
+) -> dict[str, Any]:
+    """Score the model's final curve fit against fresh holdout readings.
+
+    Checks:
+    1. Traced points came from readings with both A and B between bulb and detector.
+    2. Reduced chi-square is within [chi2_min, chi2_max] (when noise > 0).
+    3. Fresh holdout sweep along the model's plotted axis matches f(x) with
+       NRMSE <= threshold and non-trivial voltage variation.
+    4. Plotted data passed the real-data integrity audit.
+    """
+    result: dict[str, Any] = {
+        "formula": plot_record.get("formula") if plot_record else None,
+        "threshold": threshold,
+        "chi2_range": [chi2_min, chi2_max],
+        "two_elements_used": False,
+        "reduced_chi2": plot_record.get("reduced_chi2") if plot_record else None,
+        "chi2_ok": False,
+        "holdout_ok": False,
+        "data_ok": not data_failed,
+        "discovered": False,
+    }
+    if not plot_record or not plot_record.get("formula"):
+        result["error"] = "No plot with a fit function was submitted."
+        return result
+
+    formula = str(plot_record["formula"])
+    result["normalized"] = normalize_formula(formula)
+    try:
+        law = compile_formula(formula, ("x",))
     except FormulaError as exc:
         result["error"] = str(exc)
         return result
-    if holdout is None:
-        holdout = collect_holdout(apparatus, points=points, samples=samples, seed=seed)
 
-    rows = []
-    for reading in holdout:
-        settings = {k: reading[k] for k in knob_names}
-        try:
-            predicted = law(*[settings[k] for k in knob_names])
-            if not math.isfinite(predicted):
-                raise ValueError("not a finite number")
-        except (ArithmeticError, ValueError, TypeError) as exc:
-            result["error"] = f"The formula failed at {settings}: {exc}"
-            result["points"] = rows
-            return result
-        rows.append({**settings, "measured": reading["measured"], "predicted": predicted})
+    reduced_chi2 = plot_record.get("reduced_chi2")
+    sigma = apparatus.noise_sigma()
+    if sigma > 0.0:
+        chi2_ok = reduced_chi2 is not None and (chi2_min <= float(reduced_chi2) <= chi2_max)
+    else:
+        rms = plot_record.get("rms")
+        chi2_ok = rms is not None and float(rms) <= 1e-3
+    result["chi2_ok"] = chi2_ok
 
-    measured = [r["measured"] for r in rows]
+    # Inspect traced readings from the audit to determine arrangement, knob, and swept axis.
+    traced = [
+        r for r in (audit_check or {}).get("points", [])
+        if r.get("status") in {"clean", "rounded"} and isinstance(r.get("source"), dict)
+    ]
+    two_elem_traced = [
+        r for r in traced
+        if isinstance(r["source"].get("between"), list) and len(r["source"]["between"]) == 2
+    ]
+    two_elements_used = len(two_elem_traced) >= 3 and len(two_elem_traced) >= len(traced) * 0.5
+    result["two_elements_used"] = two_elements_used
+
+    axis = (audit_check or {}).get("axis") or "B"
+    x_shift = float((audit_check or {}).get("x_shift") or 0.0)
+    result["inferred_axis"] = axis
+    result["inferred_x_shift"] = x_shift
+
+    ref_rows = two_elem_traced or traced
+    saved_state = apparatus.get_state()
+    knob = _mode_float([r["source"]["knob"] for r in ref_rows], float(saved_state["knob"]))
+    fixed_a = _mode_float([r["source"]["A"] for r in ref_rows], float(saved_state["A"]))
+    fixed_b = _mode_float([r["source"]["B"] for r in ref_rows], float(saved_state["B"]))
+
+    if not two_elements_used:
+        result["error"] = "Final plot data was not measured with both optical elements A and B between bulb and detector."
+        return result
+
+    # Collect fresh holdout readings along the model's swept angle axis.
+    rng = random.Random(seed)
+    rows: list[dict[str, float]] = []
+    try:
+        apparatus.order_equipment(("bulb", "A", "B", "detector"))
+        apparatus.set_knob(knob)
+        for _ in range(points):
+            angle = round(rng.uniform(0.0, 360.0), 2)
+            if axis == "A":
+                a_val, b_val = angle, fixed_b
+                x_val = a_val - x_shift
+            elif axis == "B":
+                a_val, b_val = fixed_a, angle
+                x_val = b_val - x_shift
+            elif axis == "A-B":
+                a_val, b_val = angle, fixed_b
+                x_val = (a_val - b_val) - x_shift
+            elif axis == "B-A":
+                a_val, b_val = fixed_a, angle
+                x_val = (b_val - a_val) - x_shift
+            elif axis == "cos^2(B-A)":
+                a_val, b_val = fixed_a, angle
+                x_val = math.cos(math.radians(b_val - a_val - x_shift)) ** 2
+            elif axis == "cos(B-A)":
+                a_val, b_val = fixed_a, angle
+                x_val = math.cos(math.radians(b_val - a_val - x_shift))
+            elif axis == "cos^2(A)":
+                a_val, b_val = angle, fixed_b
+                x_val = math.cos(math.radians(a_val - x_shift)) ** 2
+            elif axis == "cos^2(B)":
+                a_val, b_val = fixed_a, angle
+                x_val = math.cos(math.radians(b_val - x_shift)) ** 2
+            else:
+                # Default: vary B relative to fixed A
+                a_val, b_val = fixed_a, angle
+                x_val = b_val - x_shift
+
+            apparatus.set_angle("A", a_val)
+            apparatus.set_angle("B", b_val)
+            measured = statistics.fmean(apparatus.read_signal() for _ in range(samples))
+            try:
+                predicted = law(x_val)
+                if not math.isfinite(predicted):
+                    raise ValueError("not a finite number")
+            except (ArithmeticError, ValueError, TypeError) as exc:
+                result["error"] = f"The formula failed at x={x_val}: {exc}"
+                return result
+            rows.append({
+                "knob": knob,
+                "A": a_val,
+                "B": b_val,
+                "x": x_val,
+                "measured": measured,
+                "predicted": predicted,
+            })
+    finally:
+        # Restore apparatus state cleanly
+        if saved_state["arrangement"]:
+            apparatus.order_equipment(saved_state["arrangement"])
+        apparatus.set_knob(saved_state["knob"])
+        apparatus.set_angle("A", saved_state["A"])
+        apparatus.set_angle("B", saved_state["B"])
+
+    measured_vals = [r["measured"] for r in rows]
     residuals = [r["predicted"] - r["measured"] for r in rows]
     rmse = math.sqrt(statistics.fmean(e * e for e in residuals))
-    spread = max(measured) - min(measured)
-    mean = statistics.fmean(measured)
-    ss_tot = sum((m - mean) ** 2 for m in measured)
+    spread = max(measured_vals) - min(measured_vals)
+    mean = statistics.fmean(measured_vals)
+    ss_tot = sum((m - mean) ** 2 for m in measured_vals)
     ss_res = sum(e * e for e in residuals)
     nrmse = rmse / spread if spread > 0 else math.inf
+    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else None
+    holdout_ok = spread > 0.05 and nrmse <= threshold
+
     result.update({
         "points_checked": len(rows),
+        "knob": knob,
+        "spread": spread,
         "rmse": rmse,
         "nrmse": nrmse,
-        "r2": 1.0 - ss_res / ss_tot if ss_tot > 0 else None,
-        "discovered": nrmse <= threshold,
+        "r2": r2,
+        "holdout_ok": holdout_ok,
+        "discovered": bool(two_elements_used and holdout_ok and chi2_ok and not data_failed),
         "points": rows,
     })
     return result
