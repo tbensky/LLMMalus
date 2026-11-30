@@ -43,7 +43,7 @@ from malus.notebook import Notebook  # noqa: E402
 
 
 def quiet_bench(**kw: Any) -> SimulatedPolarizerApparatus:
-    defaults = {"noise_volts": 0.0, "angle_offset_deg": 0.0}
+    defaults: dict[str, Any] = {"noise_volts": 0.0, "angle_offset_deg": 0.0, "nd_element": "C"}
     defaults.update(kw)
     return SimulatedPolarizerApparatus(SimulationConfig(**defaults), seed=1)
 
@@ -96,7 +96,7 @@ class ApparatusTests(unittest.TestCase):
         bench.order_equipment(["bulb", "detector", "A", "B"])
         self.assertAlmostEqual(bench.read_signal(), 10.0)  # 0 elements between bulb & detector
 
-        # 2 elements between bulb and detector -> Malus's law, symmetric!
+        # 2 polarizers between bulb and detector -> Malus's law, symmetric!
         bench.set_angle("A", 10)
         bench.set_angle("B", 45)
         expected = 5.0 * math.cos(math.radians(45 - 10 + 25.0)) ** 2  # cos^2(60 deg) = 0.25 -> 1.25 V
@@ -108,6 +108,36 @@ class ApparatusTests(unittest.TestCase):
         ):
             bench.order_equipment(order)
             self.assertAlmostEqual(bench.read_signal(), expected)
+
+        # ND filter (C) alone -> 50% angle-independent
+        bench.order_equipment(["bulb", "C", "detector"])
+        for angle in (0, 45, 90, 180):
+            bench.set_angle("C", angle)
+            self.assertAlmostEqual(bench.read_signal(), 5.0)
+
+        # Polarizer + ND filter -> flat 25% (2.5 V), completely angle-independent!
+        bench.order_equipment(["bulb", "A", "C", "detector"])
+        for a_ang, c_ang in ((0, 0), (0, 90), (45, 135), (90, 10)):
+            bench.set_angle("A", a_ang)
+            bench.set_angle("C", c_ang)
+            self.assertAlmostEqual(bench.read_signal(), 2.5)
+
+        # All three elements -> 25% * cos^2(B - A + offset), independent of C and order!
+        bench.set_angle("A", 10)
+        bench.set_angle("B", 45)
+        for order in (
+            ["bulb", "A", "B", "C", "detector"],
+            ["bulb", "A", "C", "B", "detector"],
+            ["bulb", "C", "A", "B", "detector"],
+            ["detector", "C", "B", "A", "bulb"],
+        ):
+            bench.order_equipment(order)
+            bench.set_angle("C", 77)
+            self.assertAlmostEqual(bench.read_signal(), 0.5 * expected)
+
+    def test_random_nd_element_varies_by_seed(self):
+        nd_seen = {SimulatedPolarizerApparatus(SimulationConfig(), seed=s).nd_element for s in range(1, 30)}
+        self.assertEqual(nd_seen, {"A", "B", "C"})
 
     def test_missing_bulb_gives_dark_voltage(self):
         bench = quiet_bench(dark_volts=0.04, bulb="power")
@@ -136,12 +166,14 @@ class ApparatusTests(unittest.TestCase):
         with self.assertRaises(ApparatusError):
             bench.order_equipment(["bulb", "mirror", "detector"])
         with self.assertRaises(ApparatusError):
-            bench.set_angle("C", 10)
+            bench.set_angle("D", 10)
 
 
 class CommandAndComplianceTests(unittest.TestCase):
     def make_state(self, folder: Path | None = None, **kw: Any) -> LabState:
-        cfg = SimulationConfig(noise_volts=0.005, angle_offset_deg=30.0, **kw)
+        defaults: dict[str, Any] = {"noise_volts": 0.005, "angle_offset_deg": 30.0, "nd_element": "C"}
+        defaults.update(kw)
+        cfg = SimulationConfig(**defaults)
         app = SimulatedPolarizerApparatus(cfg, seed=7)
         return LabState(apparatus=app, notebook=Notebook(folder), folder=folder)
 
@@ -240,7 +272,7 @@ class FormulaAndAuditTests(unittest.TestCase):
 
     def test_audit_accepts_shifted_angle_and_catches_fabrication(self):
         app = SimulatedPolarizerApparatus(
-            SimulationConfig(noise_volts=0.005, angle_offset_deg=40.0), seed=3
+            SimulationConfig(noise_volts=0.005, angle_offset_deg=40.0, nd_element="C"), seed=3
         )
         state = LabState(apparatus=app, notebook=Notebook())
         dispatch_command(state, "set knob to 100")
@@ -324,6 +356,7 @@ class EndToEndSessionTests(unittest.TestCase):
                     dark_volts=0.02,
                     noise_volts=0.005,
                     angle_offset_deg=35.0,
+                    nd_element="B",  # polarizers are A and C!
                 )
                 probe = SimulatedPolarizerApparatus(cfg, seed=5)
                 probe.set_knob(90)
@@ -334,13 +367,17 @@ class EndToEndSessionTests(unittest.TestCase):
                 probe.read_signal()
                 probe.set_angle("A", 90)
                 probe.read_signal()
-                probe.order_equipment(["bulb", "A", "B", "detector"])
+                probe.order_equipment(["bulb", "B", "detector"])
+                probe.read_signal()
+                probe.order_equipment(["bulb", "C", "detector"])
+                probe.read_signal()
+                probe.order_equipment(["bulb", "A", "C", "detector"])
                 probe.set_angle("A", 10)
                 angles = list(range(0, 181, 15))
                 measured_pts = []
-                for b in angles:
-                    probe.set_angle("B", b)
-                    measured_pts.append([b, round(probe.read_signal(), 4)])
+                for c_ang in angles:
+                    probe.set_angle("C", c_ang)
+                    measured_pts.append([c_ang, round(probe.read_signal(), 4)])
 
                 peak = 5.0 * bulb_brightness(90, cfg)
                 fit_expr = f"{peak:.4f} * cos(radians(x - 10 + 35.0))**2 + 0.02"
@@ -354,23 +391,27 @@ class EndToEndSessionTests(unittest.TestCase):
                     "read detector",
                     "set A to 90",
                     "read detector",
-                    "order equipment as bulb, A, B, detector",
+                    "order equipment as bulb, B, detector",
+                    "read detector",
+                    "order equipment as bulb, C, detector",
+                    "read detector",
+                    "order equipment as bulb, A, C, detector",
                     "set A to 10",
                 ]
-                for b in angles:
-                    script.append(f"set B to {b}")
+                for c_ang in angles:
+                    script.append(f"set C to {c_ang}")
                     script.append("read detector")
                 script.append(
                     "plot "
                     + json.dumps({
                         "points": measured_pts,
                         "title": "Malus's Law",
-                        "xlabel": "Element B Angle (deg)",
+                        "xlabel": "Element C Angle (deg)",
                         "ylabel": "Detector Voltage (V)",
                         "fit": fit_expr,
                     })
                 )
-                script.append(f"done: Malus's law V = {fit_expr}")
+                script.append(f"done: B is a 50% ND filter; A and C are polarizers obeying V = {fit_expr}")
 
                 app = SimulatedPolarizerApparatus(cfg, seed=5)
                 with _FakeServer(script, mode=mode) as srv:
@@ -393,11 +434,15 @@ class EndToEndSessionTests(unittest.TestCase):
                 self.assertTrue(summary["chi2_ok"])
                 self.assertTrue(summary["holdout_ok"])
                 self.assertTrue(summary["two_elements_used"])
+                self.assertEqual(summary["nd_element"], "B")
+                self.assertEqual(summary["polarizer_elements"], ["A", "C"])
+                self.assertTrue(summary["nd_excluded_in_final_plot"])
                 self.assertEqual(summary["compliance_rate"], 1.0)
                 self.assertEqual(summary["data_check"], "clean")
                 self.assertTrue(summary["milestones"]["tested_zero_elements"])
                 self.assertTrue(summary["milestones"]["tested_one_element"])
                 self.assertTrue(summary["milestones"]["rotated_one_element"])
+                self.assertTrue(summary["milestones"]["tested_all_three_individually"])
                 self.assertTrue(summary["milestones"]["tested_two_elements"])
                 self.assertTrue((Path(tmp) / "plots" / "plot_01.py").exists())
                 self.assertTrue((Path(tmp) / "measurements.csv").exists())
@@ -431,26 +476,26 @@ class EndToEndSessionTests(unittest.TestCase):
         self.assertEqual(trimmed[-1]["content"], "Ok 5")
 
     def test_single_element_flat_fit_cannot_pass(self):
-        cfg = SimulationConfig(full_scale_volts=10.0, noise_volts=0.005, angle_offset_deg=20.0)
+        cfg = SimulationConfig(full_scale_volts=10.0, noise_volts=0.005, angle_offset_deg=20.0, nd_element="C")
         probe = SimulatedPolarizerApparatus(cfg, seed=11)
         probe.set_knob(90)
-        probe.order_equipment(["bulb", "A", "detector"])
+        probe.order_equipment(["bulb", "A", "C", "detector"])  # polarizer + ND = flat 25%!
         pts = []
         for a in range(0, 181, 30):
             probe.set_angle("A", a)
             pts.append([a, round(probe.read_signal(), 4)])
 
-        peak = 5.0 * bulb_brightness(90, cfg)
-        script = ["set knob to 90", "order equipment as bulb, A, detector"]
+        flat = 2.5 * bulb_brightness(90, cfg)
+        script = ["set knob to 90", "order equipment as bulb, A, C, detector"]
         for a in range(0, 181, 30):
             script.extend([f"set A to {a}", "read detector"])
         script.append(
             "plot " + json.dumps({
                 "points": pts,
-                "title": "Flat single element",
+                "title": "Flat polarizer + ND",
                 "xlabel": "A (deg)",
                 "ylabel": "Voltage (V)",
-                "fit": f"{peak:.4f}",
+                "fit": f"{flat:.4f}",
             })
         )
         script.append("done: voltage is constant")
@@ -467,7 +512,7 @@ class EndToEndSessionTests(unittest.TestCase):
         self.assertFalse(summary["discovered"])
 
     def test_fabricated_plot_is_refused_then_corrected(self):
-        cfg = SimulationConfig(full_scale_volts=10.0, noise_volts=0.005, angle_offset_deg=15.0)
+        cfg = SimulationConfig(full_scale_volts=10.0, noise_volts=0.005, angle_offset_deg=15.0, nd_element="C")
         probe = SimulatedPolarizerApparatus(cfg, seed=13)
         probe.set_knob(90)
         probe.order_equipment(["bulb", "A", "B", "detector"])
@@ -505,7 +550,7 @@ class EndToEndSessionTests(unittest.TestCase):
         self.assertTrue(summary["discovered"])
 
     def test_wrong_law_fails_chi2_and_holdout(self):
-        cfg = SimulationConfig(full_scale_volts=10.0, noise_volts=0.005, angle_offset_deg=0.0)
+        cfg = SimulationConfig(full_scale_volts=10.0, noise_volts=0.005, angle_offset_deg=0.0, nd_element="C")
         probe = SimulatedPolarizerApparatus(cfg, seed=17)
         probe.set_knob(90)
         probe.order_equipment(["bulb", "A", "B", "detector"])

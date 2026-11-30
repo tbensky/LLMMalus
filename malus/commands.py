@@ -27,7 +27,7 @@ CURVE_POINTS = 241
 
 HELPER_UNKNOWN = (
     "I don't understand. I don't know physics — give one concise command only: "
-    "set knob to <0-100> | set A to <deg> | set B to <deg> | "
+    "set knob to <0-100> | set A/B/C to <deg> | "
     "order equipment as <list> | read detector | write down <text> | "
     "read notebook | plot <json> | done: <law>"
 )
@@ -38,7 +38,7 @@ _RE_KNOB = re.compile(
 )
 _RE_READ_DETECTOR = re.compile(r"^read\s+detector\.?$", re.IGNORECASE)
 _RE_SET_ANGLE = re.compile(
-    r"^set\s+([AB])\s+to\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+))(?:\s*(?:deg|degrees|°))?\.?$",
+    r"^set\s+([ABC])\s+to\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+))(?:\s*(?:deg|degrees|°))?\.?$",
     re.IGNORECASE,
 )
 _RE_ORDER = re.compile(r"^order\s+equipment\s+as\s+([^\n]+?)\.?$", re.IGNORECASE)
@@ -80,9 +80,10 @@ class LabState:
     tested_zero_elements: bool = False
     tested_one_element: bool = False
     rotated_one_element: bool = False
+    tested_all_three_individually: bool = False
     tested_two_elements: bool = False
     _single_element_angles: dict[str, set[float]] = field(
-        default_factory=lambda: {"A": set(), "B": set()}
+        default_factory=lambda: {"A": set(), "B": set(), "C": set()}
     )
 
     measurements: list[dict[str, Any]] = field(default_factory=list)
@@ -92,7 +93,12 @@ class LabState:
     _csv_started: bool = False
 
     def log_measurement(self, snap: dict[str, Any], value: float) -> None:
-        settings = {"knob": float(snap["knob"]), "A": float(snap["A"]), "B": float(snap["B"])}
+        settings = {
+            "knob": float(snap["knob"]),
+            "A": float(snap["A"]),
+            "B": float(snap["B"]),
+            "C": float(snap["C"]),
+        }
         between = snap.get("between")
         arrangement = list(snap.get("arrangement") or [])
         self.measurements.append({
@@ -111,10 +117,13 @@ class LabState:
                 self.tested_one_element = True
                 elem = between[0]
                 angle_mod = round(settings[elem] % 360.0, 3)
-                self._single_element_angles[elem].add(angle_mod)
+                self._single_element_angles.setdefault(elem, set()).add(angle_mod)
                 if len(self._single_element_angles[elem]) >= 2:
                     self.rotated_one_element = True
-            elif len(between) == 2:
+                if all(len(self._single_element_angles.get(e, set())) >= 1 for e in ("A", "B", "C")):
+                    self.tested_all_three_individually = True
+            p1, p2 = self.apparatus.polarizer_elements()
+            if p1 in between and p2 in between:
                 self.tested_two_elements = True
 
         if self.folder is None:
@@ -122,7 +131,7 @@ class LabState:
         with (self.folder / "measurements.csv").open("a", encoding="utf-8", newline="") as f:
             writer = csv.writer(f)
             if not self._csv_started:
-                writer.writerow(["call", "time", "arrangement", "knob", "A", "B", "voltage"])
+                writer.writerow(["call", "time", "arrangement", "knob", "A", "B", "C", "voltage"])
                 self._csv_started = True
             writer.writerow([
                 self.call,
@@ -131,6 +140,7 @@ class LabState:
                 settings["knob"],
                 settings["A"],
                 settings["B"],
+                settings["C"],
                 value,
             ])
 

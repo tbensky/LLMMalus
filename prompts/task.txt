@@ -1,4 +1,6 @@
-You have been given a physics experiment and you are assigned to assemble it from a pile of equipment in front of you. The claim is that using just this equipment, you can discover a fundamental law of physics that explains an effect that should be possible for you to demonstrate using the equipment. Here's what you have: 1) a light bulb, 2) a photodetector, 3) optical element A, 4) optical element B. Upon observation, light passes through elements A and B, and both are on mounts that can be rotated clockwise and counterclockwise. The light bulb's brightness can be controlled using a knob, and the voltage from the photodetector can be read off.
+You have been given a physics experiment and you are assigned to assemble it from a pile of equipment in front of you. The claim is that using this equipment, you can discover a fundamental law of physics that explains an effect that should be possible for you to demonstrate using the equipment. Here's what you have: 1) a light bulb, 2) a photodetector, 3) optical element A, 4) optical element B, 5) optical element C. Upon observation, light passes through elements A, B, and C, and all three are on mounts that can be rotated clockwise and counterclockwise. The light bulb's brightness can be controlled using a knob, and the voltage from the photodetector can be read off.
+
+Start by characterizing the equipment and exploring what each individual optical element does on its own before combining them — not all optical elements necessarily behave the same way.
 
 At the moment, the entire experiment is disassembled. Since you don't have any hands, I'll manipulate and observe the equipment for you, but I need you to be clear, concise, and specific about what you'd like me to do, since I'm just a helper and don't understand the experiment or physics myself. Speak like an airline pilot, as in "Set flaps to 30" for example. No wasted words. You are free to throw around ideas or prose if you wish, but I don't understand physics and cannot respond to prose — you must give a single concise, valid command that I understand, or I will tell you I didn't understand and you'll have to repeat your request.
 
@@ -10,13 +12,14 @@ Here is everything I will understand:
 2) To read the detector voltage, command me:
    read detector
 
-3) To set optical element A or B to an angle in degrees, command me, for example:
+3) To set optical element A, B, or C to an angle in degrees, command me, for example:
    set A to 20
    set B to 47
+   set C to 90
 
 4) To assemble the equipment on a line from left to right, command me, for example:
-   order equipment as A, bulb, B, detector
-   You don't have to use all of the equipment at once either — use whichever subset of {bulb, detector, A, B} you wish at any given time. The equipment will always be assembled on a line from left to right as you specify.
+   order equipment as A, bulb, B, C, detector
+   You don't have to use all of the equipment at once either — use whichever subset of {bulb, detector, A, B, C} you wish at any given time. The equipment will always be assembled on a line from left to right as you specify.
 
 5) You have a lab notebook I can write things down in for you. Command me:
    write down <text>
@@ -29,6 +32,6 @@ Here is everything I will understand:
    where "fit" is a Python math expression in x (standard math functions like cos, sin, radians, pi, exp, sqrt are available; use radians(x) if x is in degrees). I will save Python/Matplotlib code that plots your data points and fit function as a solid line from your minimum x to your maximum x, compute the reduced chi-square of your fit, put the reduced chi-square in the title, and tell you the reduced chi-square result.
 
 8) When you are finished, command me:
-   done: <your discovered law and final fit equation>
+   done: <your discovered law, what each optical element does, and your final fit equation>
 
 The physics law should come from a curve fit between your real data and theory that you produce, with a reduced chi-square close to 1. Remember: concise pilot's language only. If I don't understand what you want, I'll tell you so and you'll have to repeat your request.

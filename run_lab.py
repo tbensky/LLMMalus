@@ -105,10 +105,22 @@ def build_parser() -> argparse.ArgumentParser:
     bench.add_argument("--noise", type=float, default=0.005, help="Detector noise std dev, volts")
     bench.add_argument("--extinction", type=float, default=0.0, help="Crossed-polarizer leak")
     bench.add_argument(
+        "--nd-element",
+        choices=("A", "B", "C"),
+        default=None,
+        help="Which optical element is the 50%% ND filter (default: random A/B/C per run)",
+    )
+    bench.add_argument(
+        "--nd-transmission",
+        type=float,
+        default=0.5,
+        help="Transmission fraction of the ND filter (default: 0.5)",
+    )
+    bench.add_argument(
         "--angle-offset",
         type=float,
         default=None,
-        help="Hidden angle offset between A and B zero marks (default: random 0..180 per run)",
+        help="Hidden angle offset between the two polarizers' zero marks (default: random 0..180)",
     )
     bench.add_argument("--bulb", choices=("logistic", "power"), default="logistic")
     bench.add_argument("--bulb-midpoint", type=float, default=40.0)
@@ -128,6 +140,8 @@ def make_apparatus(args: argparse.Namespace, seed: int):
         return HardwareApparatus(), {"apparatus": "hardware"}
     fixed = {
         "extinction": args.extinction,
+        "nd_element": args.nd_element,
+        "nd_transmission": args.nd_transmission,
         "angle_offset_deg": args.angle_offset,
         "bulb": args.bulb,
         "bulb_midpoint": args.bulb_midpoint,
@@ -149,6 +163,8 @@ def make_apparatus(args: argparse.Namespace, seed: int):
         "apparatus": "simulated",
         "simulation": {
             **asdict(config),
+            "actual_nd_element": app.nd_element,
+            "actual_polarizers": list(app.polarizer_elements()),
             "actual_angle_offset_deg": app.angle_offset_deg,
             "actual_initial_angles": app.initial_angles,
         },

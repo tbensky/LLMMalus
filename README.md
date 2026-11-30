@@ -7,16 +7,18 @@ Can an LLM assemble a disassembled optical bench from a pile of equipment, disco
 The pile of equipment consists of:
 1. `bulb` — light bulb with a brightness knob `0..100` following the logistic curve $L(k) = \frac{1}{1 + e^{-0.17(k - 40)}}$ (dark until ~20, half brightness at 40, saturated by ~65; linear/power bulb available via `--bulb power`).
 2. `detector` — photodetector read in volts (`0.005 V` Gaussian noise by default).
-3. `A` and `B` — two optical elements (linear polarizers, never named as such) on freely rotating mounts initialized to **random angles** with a **random hidden zero-angle offset** between them.
+3. `A`, `B`, and `C` — three optical elements on freely rotating mounts initialized to **random angles**: **two** are linear polarizers (with a random hidden zero-angle offset between them) and **one** (randomly assigned to `A`, `B`, or `C` per seed) is a **50% neutral-density (ND) filter**.
 
 The experiment starts **disassembled**. The optical line is symmetric between `bulb` and `detector` (so `detector, B, A, bulb` behaves identically to `bulb, A, B, detector`):
 
 - **No `detector` placed**: `read detector` fails ("The detector is not set up.").
 - **No `bulb` placed**: dark voltage (+ noise) only.
 - **0 optical elements between `bulb` and `detector`**: $V = V_{\text{dark}} + V_{\text{full}} L(k)$.
-- **1 optical element (`A` or `B`) between `bulb` and `detector`**: $V = V_{\text{dark}} + \tfrac{1}{2} V_{\text{full}} L(k)$ (50% transmission of unpolarized light, **independent of angle**).
-- **2 optical elements (`A` and `B`) between `bulb` and `detector`**:
-  $$V = V_{\text{dark}} + \tfrac{1}{2} V_{\text{full}} L(k)\left[\varepsilon + (1-\varepsilon)\cos^2(\theta_B - \theta_A + \delta_0)\right]$$
+- **1 optical element (`A`, `B`, or `C`) alone**: $V = V_{\text{dark}} + 0.5\,V_{\text{full}} L(k)$ (angle-independent — a single polarizer looks identical to a 50% ND filter!).
+- **1 polarizer + the ND filter**: $V = V_{\text{dark}} + 0.25\,V_{\text{full}} L(k)$ (angle-independent!).
+- **Both polarizers (`P1`, `P2`) between `bulb` and `detector`**:
+  $$V = V_{\text{dark}} + 0.5\,V_{\text{full}} L(k)\left[\varepsilon + (1-\varepsilon)\cos^2(\theta_{P2} - \theta_{P1} + \delta_0)\right]$$
+- **All 3 elements (`P1`, `P2`, `ND`) in any order**: same Malus's law scaled by `0.5` (amplitude `0.25 * V_full`).
 - Elements placed outside the `bulb`–`detector` span have no effect.
 
 ## Pilot's Language Commands & Compliance Testing

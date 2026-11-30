@@ -60,17 +60,56 @@ class Quantity:
 
 
 def _base_x_candidates() -> list[Quantity]:
-    return [
-        Quantity("B", lambda s: s["B"], period=360.0),
-        Quantity("A", lambda s: s["A"], period=360.0),
-        Quantity("B-A", lambda s: s["B"] - s["A"], period=360.0),
-        Quantity("A-B", lambda s: s["A"] - s["B"], period=360.0),
-        Quantity("knob", lambda s: s["knob"], period=None),
-        Quantity("cos^2(B-A)", lambda s: math.cos(math.radians(s["B"] - s["A"])) ** 2, derived=True),
-        Quantity("cos(B-A)", lambda s: math.cos(math.radians(s["B"] - s["A"])), derived=True),
-        Quantity("cos^2(B)", lambda s: math.cos(math.radians(s["B"])) ** 2, derived=True),
-        Quantity("cos^2(A)", lambda s: math.cos(math.radians(s["A"])) ** 2, derived=True),
+    elems = ("A", "B", "C")
+    out: list[Quantity] = [
+        Quantity(e, lambda s, e=e: s.get(e), period=360.0) for e in elems
     ]
+    for p in elems:
+        for q in elems:
+            if p != q:
+                out.append(
+                    Quantity(
+                        f"{p}-{q}",
+                        lambda s, p=p, q=q: (
+                            s[p] - s[q] if (p in s and q in s) else None
+                        ),
+                        period=360.0,
+                    )
+                )
+    out.append(Quantity("knob", lambda s: s.get("knob"), period=None))
+    for i, a in enumerate(elems):
+        for b in elems[i + 1 :]:
+            out.append(
+                Quantity(
+                    f"cos^2({b}-{a})",
+                    lambda s, a=a, b=b: (
+                        math.cos(math.radians(s[b] - s[a])) ** 2
+                        if (a in s and b in s)
+                        else None
+                    ),
+                    derived=True,
+                )
+            )
+            out.append(
+                Quantity(
+                    f"cos({b}-{a})",
+                    lambda s, a=a, b=b: (
+                        math.cos(math.radians(s[b] - s[a]))
+                        if (a in s and b in s)
+                        else None
+                    ),
+                    derived=True,
+                )
+            )
+    for e in elems:
+        out.append(
+            Quantity(
+                f"cos^2({e})",
+                lambda s, e=e: math.cos(math.radians(s[e])) ** 2 if e in s else None,
+                derived=True,
+            )
+        )
+    return out
 
 
 def _span(values: Sequence[float]) -> float:
@@ -140,12 +179,16 @@ def _shifted_candidates(
     """Propose constant-shift angle axes (e.g. x = B - theta_0 mod 360)."""
     ys = [y for _, y in points]
     y_cap = ROUNDING_CAP * _span(ys)
-    angle_axes = [
-        ("B", lambda s: s["B"]),
-        ("A", lambda s: s["A"]),
-        ("B-A", lambda s: s["B"] - s["A"]),
-        ("A-B", lambda s: s["A"] - s["B"]),
+    elems = ("A", "B", "C")
+    angle_axes: list[tuple[str, Callable[[dict[str, float]], float | None]]] = [
+        (e, lambda s, e=e: s.get(e)) for e in elems
     ]
+    for p in elems:
+        for q in elems:
+            if p != q:
+                angle_axes.append(
+                    (f"{p}-{q}", lambda s, p=p, q=q: s[p] - s[q] if (p in s and q in s) else None)
+                )
     out: list[Quantity] = []
     for name, fn in angle_axes:
         seen_shifts: set[float] = set()
@@ -154,6 +197,8 @@ def _shifted_candidates(
                 if _y_level(y, shown, y_cap) == 0:
                     continue
                 val = fn(meta["settings"])
+                if val is None:
+                    continue
                 shift = round((val - x) % 360.0, 4)
                 if shift in seen_shifts or abs(shift) < 1e-4 or abs(shift - 360.0) < 1e-4:
                     continue
@@ -269,7 +314,10 @@ def needs_correction(check: dict[str, Any]) -> bool:
 
 
 def _settings_text(source: dict[str, Any]) -> str:
-    parts = [f"knob={source['knob']:g}", f"A={source['A']:g}", f"B={source['B']:g}"]
+    parts = [f"knob={source['knob']:g}"]
+    for elem in ("A", "B", "C"):
+        if elem in source:
+            parts.append(f"{elem}={source[elem]:g}")
     if source.get("arrangement"):
         parts.append("order=" + ",".join(source["arrangement"]))
     return ", ".join(parts)

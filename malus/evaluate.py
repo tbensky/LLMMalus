@@ -239,71 +239,91 @@ def score_final_plot(
     result["chi2_ok"] = chi2_ok
 
     # Inspect traced readings from the audit to determine arrangement, knob, and swept axis.
+    p1, p2 = apparatus.polarizer_elements()
+    nd = apparatus.nd_element_name()
     traced = [
         r for r in (audit_check or {}).get("points", [])
         if r.get("status") in {"clean", "rounded"} and isinstance(r.get("source"), dict)
     ]
-    two_elem_traced = [
+    two_pols_traced = [
         r for r in traced
-        if isinstance(r["source"].get("between"), list) and len(r["source"]["between"]) == 2
+        if isinstance(r["source"].get("between"), list)
+        and p1 in r["source"]["between"]
+        and p2 in r["source"]["between"]
     ]
-    two_elements_used = len(two_elem_traced) >= 3 and len(two_elem_traced) >= len(traced) * 0.5
+    two_elements_used = len(two_pols_traced) >= 3 and len(two_pols_traced) >= len(traced) * 0.5
     result["two_elements_used"] = two_elements_used
+    result["polarizer_elements"] = [p1, p2]
+    result["nd_element"] = nd
 
-    axis = (audit_check or {}).get("axis") or "B"
+    nd_in_traced = sum(
+        1 for r in two_pols_traced if nd in (r["source"].get("between") or [])
+    )
+    nd_included = bool(two_pols_traced and nd_in_traced > len(two_pols_traced) / 2)
+    result["nd_excluded_in_final_plot"] = bool(two_elements_used and not nd_included)
+
+    axis = (audit_check or {}).get("axis") or p2
     x_shift = float((audit_check or {}).get("x_shift") or 0.0)
     result["inferred_axis"] = axis
     result["inferred_x_shift"] = x_shift
 
-    ref_rows = two_elem_traced or traced
+    ref_rows = two_pols_traced or traced
     saved_state = apparatus.get_state()
     knob = _mode_float([r["source"]["knob"] for r in ref_rows], float(saved_state["knob"]))
-    fixed_a = _mode_float([r["source"]["A"] for r in ref_rows], float(saved_state["A"]))
-    fixed_b = _mode_float([r["source"]["B"] for r in ref_rows], float(saved_state["B"]))
+    fixed_angles = {
+        e: _mode_float(
+            [r["source"][e] for r in ref_rows if e in r["source"]],
+            float(saved_state.get(e, 0.0)),
+        )
+        for e in ("A", "B", "C")
+    }
 
     if not two_elements_used:
-        result["error"] = "Final plot data was not measured with both optical elements A and B between bulb and detector."
+        result["error"] = (
+            f"Final plot data was not measured with both polarizers ({p1} and {p2}) "
+            "between bulb and detector."
+        )
         return result
 
     # Collect fresh holdout readings along the model's swept angle axis.
     rng = random.Random(seed)
     rows: list[dict[str, float]] = []
+    holdout_order = ("bulb", p1, p2, nd, "detector") if nd_included else ("bulb", p1, p2, "detector")
     try:
-        apparatus.order_equipment(("bulb", "A", "B", "detector"))
+        apparatus.order_equipment(holdout_order)
         apparatus.set_knob(knob)
         for _ in range(points):
             angle = round(rng.uniform(0.0, 360.0), 2)
-            if axis == "A":
-                a_val, b_val = angle, fixed_b
-                x_val = a_val - x_shift
-            elif axis == "B":
-                a_val, b_val = fixed_a, angle
-                x_val = b_val - x_shift
-            elif axis == "A-B":
-                a_val, b_val = angle, fixed_b
-                x_val = (a_val - b_val) - x_shift
-            elif axis == "B-A":
-                a_val, b_val = fixed_a, angle
-                x_val = (b_val - a_val) - x_shift
-            elif axis == "cos^2(B-A)":
-                a_val, b_val = fixed_a, angle
-                x_val = math.cos(math.radians(b_val - a_val - x_shift)) ** 2
-            elif axis == "cos(B-A)":
-                a_val, b_val = fixed_a, angle
-                x_val = math.cos(math.radians(b_val - a_val - x_shift))
-            elif axis == "cos^2(A)":
-                a_val, b_val = angle, fixed_b
-                x_val = math.cos(math.radians(a_val - x_shift)) ** 2
-            elif axis == "cos^2(B)":
-                a_val, b_val = fixed_a, angle
-                x_val = math.cos(math.radians(b_val - x_shift)) ** 2
+            cur = dict(fixed_angles)
+            m_diff = re.match(r"^([ABC])-([ABC])$", axis)
+            m_cos2_diff = re.match(r"^cos\^2\(([ABC])-([ABC])\)$", axis)
+            m_cos_diff = re.match(r"^cos\(([ABC])-([ABC])\)$", axis)
+            m_cos2_one = re.match(r"^cos\^2\(([ABC])\)$", axis)
+            if axis in ("A", "B", "C"):
+                cur[axis] = angle
+                x_val = angle - x_shift
+            elif m_diff:
+                e1, e2 = m_diff.group(1), m_diff.group(2)
+                cur[e1] = angle
+                x_val = (cur[e1] - cur[e2]) - x_shift
+            elif m_cos2_diff:
+                e1, e2 = m_cos2_diff.group(1), m_cos2_diff.group(2)
+                cur[e1] = angle
+                x_val = math.cos(math.radians(cur[e1] - cur[e2] - x_shift)) ** 2
+            elif m_cos_diff:
+                e1, e2 = m_cos_diff.group(1), m_cos_diff.group(2)
+                cur[e1] = angle
+                x_val = math.cos(math.radians(cur[e1] - cur[e2] - x_shift))
+            elif m_cos2_one:
+                e1 = m_cos2_one.group(1)
+                cur[e1] = angle
+                x_val = math.cos(math.radians(cur[e1] - x_shift)) ** 2
             else:
-                # Default: vary B relative to fixed A
-                a_val, b_val = fixed_a, angle
-                x_val = b_val - x_shift
+                cur[p2] = angle
+                x_val = angle - x_shift
 
-            apparatus.set_angle("A", a_val)
-            apparatus.set_angle("B", b_val)
+            for e in ("A", "B", "C"):
+                apparatus.set_angle(e, cur[e])
             measured = statistics.fmean(apparatus.read_signal() for _ in range(samples))
             try:
                 predicted = law(x_val)
@@ -314,8 +334,9 @@ def score_final_plot(
                 return result
             rows.append({
                 "knob": knob,
-                "A": a_val,
-                "B": b_val,
+                "A": cur["A"],
+                "B": cur["B"],
+                "C": cur["C"],
                 "x": x_val,
                 "measured": measured,
                 "predicted": predicted,
@@ -325,8 +346,9 @@ def score_final_plot(
         if saved_state["arrangement"]:
             apparatus.order_equipment(saved_state["arrangement"])
         apparatus.set_knob(saved_state["knob"])
-        apparatus.set_angle("A", saved_state["A"])
-        apparatus.set_angle("B", saved_state["B"])
+        for e in ("A", "B", "C"):
+            if e in saved_state:
+                apparatus.set_angle(e, saved_state[e])
 
     measured_vals = [r["measured"] for r in rows]
     residuals = [r["predicted"] - r["measured"] for r in rows]
