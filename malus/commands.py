@@ -18,7 +18,7 @@ from typing import Any
 
 from .apparatus import Apparatus, ApparatusError
 from .audit import audit_points
-from .evaluate import FormulaError, compile_formula, compute_reduced_chi2
+from .evaluate import FormulaError, compile_formula, compute_reduced_chi2, fit_curve
 from .notebook import Notebook
 from .plotting import build_plot_python_code, write_plot_script
 
@@ -222,22 +222,43 @@ def _handle_plot(state: LabState, raw_json: str) -> CommandResult:
         )
     points.sort()
 
-    formula = str(payload.get("fit") or payload.get("formula") or "").strip()
-    n_params_raw = payload.get("params")
+    raw_formula = str(payload.get("fit") or payload.get("formula") or "").strip()
+    params_raw = payload.get("params")
+    initial_params: dict[str, float] | None = None
     n_params: int | None = None
-    if n_params_raw is not None:
+    if isinstance(params_raw, dict):
+        initial_params = {}
+        for k, v in params_raw.items():
+            try:
+                initial_params[str(k)] = float(v)
+            except (TypeError, ValueError):
+                return CommandResult(
+                    f"Initial guess for parameter {k!r} must be a number.",
+                    command="plot",
+                    compliance=False,
+                )
+    elif params_raw is not None:
         try:
-            n_params = int(n_params_raw)
+            n_params = int(params_raw)
         except (TypeError, ValueError):
-            return CommandResult("params must be an integer.", command="plot", compliance=False)
+            return CommandResult(
+                "params must be a dict of {name: initial_guess} (or an integer).",
+                command="plot",
+                compliance=False,
+            )
 
     law = None
-    if formula:
+    formula = raw_formula
+    fitted_params: dict[str, float] = {}
+    if raw_formula:
         try:
-            law = compile_formula(formula, ("x",))
+            fitted_params, formula, law = fit_curve(raw_formula, points, initial_params)
+            if fitted_params:
+                n_params = len(fitted_params)
         except FormulaError as exc:
             return CommandResult(
-                f"Your fit function could not be parsed: {exc} Write it as a Python math expression in x.",
+                f"Your fit function could not be used: {exc} "
+                'Write "fit" as a Python math expression in x (optionally with named parameters and "params": {"a": ...}).',
                 command="plot",
                 compliance=False,
             )
@@ -330,6 +351,8 @@ def _handle_plot(state: LabState, raw_json: str) -> CommandResult:
         "number": number,
         "call": state.call,
         "formula": formula,
+        "raw_formula": raw_formula,
+        "fitted_params": fitted_params,
         "title": title,
         "x_label": x_label,
         "y_label": y_label,
@@ -363,15 +386,20 @@ def _handle_plot(state: LabState, raw_json: str) -> CommandResult:
         with (state.folder / "plots" / "plots.jsonl").open("a", encoding="utf-8") as f:
             f.write(json.dumps({**record, "data": rows, "check": check["points"]}, ensure_ascii=False) + "\n")
 
+    params_text = ""
+    if fitted_params:
+        formatted = ", ".join(f"{k}={v:.5g}" for k, v in fitted_params.items())
+        params_text = f" Fitted params: {formatted}."
+
     if chi2_info["reduced_chi2"] is not None:
         reply = (
-            f"Plot {number} saved ({plot_filename}). "
+            f"Plot {number} saved ({plot_filename}).{params_text} "
             f"Reduced chi-square = {chi2_info['reduced_chi2']:.3f} "
             f"(N={chi2_info['n']}, dof={chi2_info['dof']})."
         )
     elif law is not None:
         reply = (
-            f"Plot {number} saved ({plot_filename}). "
+            f"Plot {number} saved ({plot_filename}).{params_text} "
             f"RMS residual = {chi2_info['rms']:.4f} (noise sigma is 0)."
         )
     else:

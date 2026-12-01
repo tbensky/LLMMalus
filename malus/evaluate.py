@@ -96,6 +96,180 @@ def compile_formula(text: str, variables: tuple[str, ...] = ("x",)) -> Callable[
     return evaluate
 
 
+MAX_FIT_PARAMS = 6
+
+
+def extract_free_names(text: str, independent: str = "x") -> list[str]:
+    """Return ordered unique non-math variable names in `text` besides `independent`."""
+    expr = normalize_formula(text)
+    if not expr:
+        return []
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError as exc:
+        raise FormulaError(f"Not a valid expression: {exc.msg}") from None
+    reserved = {independent, "math"} | set(_MATH_NAMES) | set(_EXTRA_FUNCS)
+    seen: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id not in reserved and node.id not in seen:
+            seen.append(node.id)
+    return seen
+
+
+def substitute_params(formula: str, fitted: dict[str, float]) -> str:
+    """Replace parameter variable names in `formula` with their fitted numeric values."""
+    expr = normalize_formula(formula)
+    for name in sorted(fitted, key=len, reverse=True):
+        val = fitted[name]
+        rep = f"({val:.6g})" if val < 0 else f"{val:.6g}"
+        expr = re.sub(rf"\b{re.escape(name)}\b", rep, expr)
+    return expr
+
+
+def _nelder_mead(
+    objective: Callable[[list[float]], float],
+    start: list[float],
+    *,
+    step_scale: float = 0.25,
+    min_step: float = 1.0,
+    max_iter: int = 500,
+    tol_f: float = 1e-12,
+    tol_x: float = 1e-9,
+) -> tuple[list[float], float]:
+    """Bounded pure-Python Nelder-Mead simplex minimizer (stdlib only)."""
+    n = len(start)
+    simplex: list[list[float]] = [list(start)]
+    for i in range(n):
+        pt = list(start)
+        step = max(min_step, step_scale * abs(pt[i]))
+        pt[i] += step
+        simplex.append(pt)
+
+    values = [objective(p) for p in simplex]
+
+    for _ in range(max_iter):
+        order = sorted(range(n + 1), key=lambda idx: values[idx])
+        simplex = [simplex[i] for i in order]
+        values = [values[i] for i in order]
+
+        if values[-1] - values[0] < tol_f:
+            spread = max(
+                abs(simplex[k][j] - simplex[0][j])
+                for k in range(1, n + 1)
+                for j in range(n)
+            )
+            if spread < tol_x:
+                break
+
+        centroid = [sum(simplex[k][j] for k in range(n)) / n for j in range(n)]
+
+        # Reflection
+        xr = [centroid[j] + (centroid[j] - simplex[-1][j]) for j in range(n)]
+        fr = objective(xr)
+        if values[0] <= fr < values[-2]:
+            simplex[-1], values[-1] = xr, fr
+            continue
+
+        # Expansion
+        if fr < values[0]:
+            xe = [centroid[j] + 2.0 * (xr[j] - centroid[j]) for j in range(n)]
+            fe = objective(xe)
+            if fe < fr:
+                simplex[-1], values[-1] = xe, fe
+            else:
+                simplex[-1], values[-1] = xr, fr
+            continue
+
+        # Contraction
+        if fr < values[-1]:
+            xc = [centroid[j] + 0.5 * (xr[j] - centroid[j]) for j in range(n)]
+        else:
+            xc = [centroid[j] + 0.5 * (simplex[-1][j] - centroid[j]) for j in range(n)]
+        fc = objective(xc)
+        if fc < min(fr, values[-1]):
+            simplex[-1], values[-1] = xc, fc
+            continue
+
+        # Shrink
+        for k in range(1, n + 1):
+            simplex[k] = [simplex[0][j] + 0.5 * (simplex[k][j] - simplex[0][j]) for j in range(n)]
+            values[k] = objective(simplex[k])
+
+    best_idx = min(range(n + 1), key=lambda idx: values[idx])
+    return simplex[best_idx], values[best_idx]
+
+
+def fit_curve(
+    formula: str,
+    points: Sequence[tuple[float, float]],
+    initial_params: dict[str, float] | None = None,
+) -> tuple[dict[str, float], str, Callable[[float], float]]:
+    """Optimize named parameters in `formula` against `points` via Nelder-Mead.
+
+    Returns (fitted_params_dict, resolved_formula_str, compiled_1d_law).
+    """
+    free_names = extract_free_names(formula, independent="x")
+    if initial_params:
+        for k in initial_params:
+            if k not in free_names:
+                raise FormulaError(
+                    f"Parameter {k!r} in params does not appear in fit expression {formula!r}."
+                )
+    if not free_names:
+        law = compile_formula(formula, ("x",))
+        return {}, normalize_formula(formula), law
+
+    if len(free_names) > MAX_FIT_PARAMS:
+        raise FormulaError(
+            f"Too many fit parameters ({len(free_names)}); at most {MAX_FIT_PARAMS} are allowed."
+        )
+    if len(points) <= len(free_names):
+        raise FormulaError(
+            f"Need more data points ({len(points)}) than fit parameters ({len(free_names)}) "
+            "to compute reduced chi-square."
+        )
+
+    param_names = tuple(free_names)
+    compiled = compile_formula(formula, ("x", *param_names))
+    start: list[float] = []
+    for name in param_names:
+        raw_val = (initial_params or {}).get(name, 1.0)
+        try:
+            v = float(raw_val)
+        except (TypeError, ValueError):
+            raise FormulaError(f"Initial guess for parameter {name!r} must be a number.") from None
+        if not math.isfinite(v):
+            raise FormulaError(f"Initial guess for parameter {name!r} must be finite.")
+        start.append(v)
+
+    xs = [float(x) for x, _ in points]
+    ys = [float(y) for _, y in points]
+
+    def sse(vec: list[float]) -> float:
+        total = 0.0
+        for x, y in zip(xs, ys):
+            try:
+                pred = compiled(x, *vec)
+                if not math.isfinite(pred):
+                    return 1e300
+            except (ArithmeticError, ValueError, TypeError):
+                return 1e300
+            diff = y - pred
+            total += diff * diff
+        return total
+
+    # Coarse pass (handles degree-scale shifts & amplitude) + polish pass
+    best_vec, best_sse = _nelder_mead(sse, start, step_scale=0.3, min_step=5.0, max_iter=500)
+    best_vec, best_sse = _nelder_mead(sse, best_vec, step_scale=0.05, min_step=0.1, max_iter=400)
+    if best_sse >= 1e299:
+        raise FormulaError("Optimizer could not evaluate the fit expression on the data points.")
+
+    fitted = {name: round(val, 6) for name, val in zip(param_names, best_vec)}
+    resolved = substitute_params(formula, fitted)
+    law_1d = compile_formula(resolved, ("x",))
+    return fitted, resolved, law_1d
+
+
 def estimate_param_count(formula: str) -> int:
     """Estimate the number of fitted numeric parameters in a 1D fit expression.
 

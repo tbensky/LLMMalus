@@ -266,6 +266,32 @@ class CommandAndComplianceTests(unittest.TestCase):
             self.assertIn("reduced chi-square =", code)
             self.assertIn("ax.errorbar(", code)
 
+            # Parametric Nelder-Mead fit via lab computer optimizer
+            param_payload = {
+                "points": points,
+                "title": "Malus Law Optimized",
+                "xlabel": "Angle B (deg)",
+                "ylabel": "Voltage (V)",
+                "fit": "I0 * cos(radians(x + phi))**2 + c",
+                "params": {"I0": 4.5, "phi": 20.0, "c": 0.05},
+            }
+            opt_res = dispatch_command(state, f"plot {json.dumps(param_payload)}")
+            self.assertTrue(opt_res.compliance)
+            self.assertIn("Fitted params:", opt_res.text)
+            self.assertIn("Reduced chi-square =", opt_res.text)
+            self.assertLess(opt_res.data["reduced_chi2"], 2.5)
+            self.assertAlmostEqual(opt_res.data["fitted_params"]["I0"], peak, delta=0.05)
+            self.assertAlmostEqual(opt_res.data["fitted_params"]["phi"] % 180.0, 30.0, delta=0.5)
+
+            # Too many parameters (> 6) should be rejected
+            too_many = {
+                "points": points,
+                "fit": "p1*x**6 + p2*x**5 + p3*x**4 + p4*x**3 + p5*x**2 + p6*x + p7",
+            }
+            bad_res = dispatch_command(state, f"plot {json.dumps(too_many)}")
+            self.assertFalse(bad_res.compliance)
+            self.assertIn("Too many fit parameters", bad_res.text)
+
 
 class FormulaAndAuditTests(unittest.TestCase):
     def test_param_count_estimation(self):

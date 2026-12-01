@@ -27,9 +27,9 @@ Here is everything I will understand:
 6) To hear everything you have written in your notebook so far, command me:
    read notebook
 
-7) To make a plot with your curve fit, command me:
-   plot {"points": [[x1, y1], [x2, y2], ...], "title": "...", "xlabel": "...", "ylabel": "...", "fit": "..."}
-   where "fit" is a Python math expression in x (standard math functions like cos, sin, radians, pi, exp, sqrt are available; use radians(x) if x is in degrees). I will save Python/Matplotlib code that plots your data points and fit function as a solid line from your minimum x to your maximum x, compute the reduced chi-square of your fit, put the reduced chi-square in the title, and tell you the reduced chi-square result.
+7) To make a plot with your curve fit on the lab computer, command me:
+   plot {"points": [[x1, y1], [x2, y2], ...], "title": "...", "xlabel": "...", "ylabel": "...", "fit": "...", "params": {"a": 4.0, "b": 0.0}}
+   where "fit" is a Python math expression in x (standard math functions like cos, sin, radians, pi, exp, sqrt are available; use radians(x) if x is in degrees) and optional "params" is a dictionary of named fit parameters with initial guesses (up to 6) for the lab computer's least-squares optimizer. I will optimize your parameters, save Python/Matplotlib code that plots your data points and best-fit function as a solid line from your minimum x to your maximum x with the reduced chi-square in the title, and tell you the fitted parameters and reduced chi-square result.
 
 8) When you are finished, command me:
    done: <your discovered law, what each optical element does, and your final fit equation>
